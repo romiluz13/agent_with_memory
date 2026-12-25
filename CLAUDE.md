@@ -28,15 +28,24 @@ If port 27017 is taken, set `MONGODB_PORT` for Docker Compose and `MONGODB_URI` 
 - `src/agent_with_memory/memory.py`: `Memory`, the only way to the collection. Every query names its user.
 - `src/agent_with_memory/search.py`: `Search`, used only by `Memory`. It holds the search indexes and the hybrid query.
 - `src/agent_with_memory/vectors.py`: the two ways to get vectors, `MadeByMongoDB` and `MadeHere`. `Search` uses one of them, or none.
-- `src/agent_with_memory/middleware.py`: `MemoryMiddleware`, the only code that knows the shape of messages and requests. It stores each message, recalls memories before a turn and extracts facts after the reply. `Extractor` is the callable it takes.
+- `src/agent_with_memory/middleware.py`: `MemoryMiddleware`, the only code that knows the shape of messages and requests. It stores each message, recalls memories before a turn and extracts facts after the reply. `extract` does the last step again for one message. `Extractor` is the callable it takes.
 
-One collection holds two kinds of document. An event is one message as it was said, and its id is the LangChain message id. A user's event also holds the receipt: what recall chose for it. A fact is one statement about a user, with the event it came from, whether it is current, and its changes: each time it was replaced or restored.
+One collection holds two kinds of document. An event is one message as it was said, and its id is the LangChain message id. A user's event also holds the id of its reply and the receipt: what recall chose for it. A fact is one statement about a user, with the event it came from, whether it is current, and its changes: each time it was replaced or restored.
 
 ## Rules the tests hold
 
 - `memory.config(user, conversation)` makes the thread id, and the middleware reads the user and conversation back from it. A thread id of any other form is refused. The check catches mistakes; it does not prove who made the id. Never build one by hand.
 - `MemoryMiddleware` comes first in the middleware list. After another middleware that adds a message, it would take that message for the user's.
-- `before_agent` decides which message is the user's, and its id is kept for the turn. Never look for "the last HumanMessage" later, because other middleware may have added one.
+- `before_agent` decides which messages are the user's, and their ids are kept for the turn. Never look for "the last HumanMessage" later, because other middleware may have added one.
+- Several user messages in one call are one turn. Each is stored and gives its own facts. The last one carries the memories and the receipt, because the reply follows it.
+- A turn is open until its reply is stored. A thread is only a cache of events: when it is new, or its last turn is still open, the turn starts from the completed turns in the events. So nothing of a failed turn reaches a later request. A retry is the same message sent again. It never resumes the graph, because what was recalled is gone.
+- After a failed turn the thread still holds its messages. `before_agent` marks each message it begins with, so one that is sent again, without the mark, can be told from one that was left behind.
+- Other middleware may add a HumanMessage to a turn. Its id is noted on the user's event before the model is called, because after a failure it would look like something the user said next. The limit: if a turn fails, a HumanMessage that other middleware added after the last model call, or put in place of the user's own message, may be stored as the user's. Nothing in the thread tells the two apart.
+- The turns read back are put in the thread with `Overwrite`. LangGraph would stream them to the caller as new messages if they were returned as a list.
+- A message id comes from the caller. It is a retry only if the user, the conversation and the text are the same too. Any other message with a stored id is refused, and the error does not say whose id it is.
+- An error in `before_agent` is kept, and raised by the model call, or by `after_agent` if other middleware ends the turn first. A hook that raises cannot change the thread, and what the call brought would go out with the next message. The thread is not repaired: it is emptied and counts as new, so the next call builds it again from the completed turns. A message that was stored stays stored. After a refusal the thread is built again at once, because in an empty thread a message that already has its reply would be answered again.
+- A model call or `after_agent` without a turn raises a plain error. This happens when a graph is resumed after its turn could not begin.
+- A call that is cancelled or killed in `before_agent` cannot change the thread. Its message goes out with the next one.
 - Recalled text goes into the current user message of the request only. It never enters the graph's messages, so it is never checkpointed.
 - A turn that resumes after a pause reads its memories back by the ids in its receipt, also those replaced meanwhile. It never recalls again, because a turn goes on with the request it began with. A memory that no longer exists is left out.
 - Recall gives the 10 current facts that became current last, and 10 that search finds for the message, each once and with the time it was said. The newest are read from the collection, so a fact is there in the next turn without waiting for a search index.
@@ -45,13 +54,14 @@ One collection holds two kinds of document. An event is one message as it was sa
 - Search may fail, lack its indexes or lack its vectors. The turn then goes on with what is left: text search if only vectors fail, otherwise the newest. The log and the receipt say so.
 - The receipt is stored when the memories are chosen, before the model is called. It holds ids, places and how search went, never text.
 - Creating indexes is a step of its own. Opening `Memory` never creates one. There are at most two search indexes.
-- Facts come from the user's own message. The previous reply and the current facts are context; tool results are never passed to the extractor.
-- The extractor sees all current facts and proposes; `Memory` decides. A new fact may name several facts to replace. Each is replaced only if it is the same user's, still current and said earlier; the others stay as they are.
+- Facts come from the user's own message. The previous reply and the current facts are context. A tool's result is passed to the extractor only if it was the reply itself.
+- The extractor sees all current facts and proposes; `Memory` decides. A new fact may name several facts to replace. Each is replaced only if it is the same user's, still current, said earlier and not restored since; the others stay as they are.
+- A message has the facts of its last extraction only. The extractor is shown the facts as they were without the message's own. A fact that is found again keeps its id, the others are deleted, and what they replaced is current again. But once one of its facts was replaced or restored, extracting it again changes nothing.
 - New facts are stored before old ones are closed, and each is closed by a conditional update. A crash or a second writer can leave both current, but never loses one.
-- `restore` leaves both facts current. A fact's changes are only ever added to, and they hold ids, never text.
+- `restore` leaves both facts current. A fact's changes hold ids, never text. They are only ever added to, except that a repeated extraction takes back its own.
 - `NewFact` refuses anything but a text and a tuple of ids, because a model fills it in. One malformed fact fails the whole extraction, and nothing is stored.
 - `fact_history` follows every fact that was replaced, restored or not, and lists each once.
-- A failed extraction, or one that returns a plain string, keeps the reply and marks the user's event.
+- A failed extraction, or one that returns a plain string, keeps the reply and marks the user's event. The mark is set before the extractor runs and cleared when the facts are stored, so a crash leaves it too.
 - LangGraph calls sync hooks inline on the async path. Hooks that touch MongoDB or the extractor therefore have an async version that runs in a thread.
 
 ## Tests

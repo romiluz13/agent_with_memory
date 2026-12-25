@@ -28,9 +28,10 @@ def extractor(message, *, previous_reply, current_facts):
     return [NewFact(message, replaces=tuple(homes))]
 
 
+remembering = MemoryMiddleware(memory, extractor)
 agent = create_agent(
     model,  # any LangChain chat model
-    middleware=[MemoryMiddleware(memory, extractor)],
+    middleware=[remembering],
     checkpointer=MongoDBSaver(client, "my_app"),
 )
 
@@ -38,7 +39,9 @@ agent.invoke({"messages": [HumanMessage("I live in Paris.")]}, memory.config("al
 agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config("alice", "second"))
 ```
 
-The second request carries the fact and the time it was said. `current_facts` holds all of the user's current facts, so the extractor can replace an older one too. Send one user message per call: for now, only the last one is remembered.
+The second request carries the fact and the time it was said. `current_facts` holds all of the user's current facts, so the extractor can replace an older one too.
+
+A call may hold several user messages. Each is stored and gives its own facts. Recall searches for all of them together, and the last one carries the memories, because the reply follows it.
 
 Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it.
 
@@ -99,7 +102,38 @@ rome, paris = memory.fact_history("alice", rome.id)
 paris.changes  # now also when it was restored
 ```
 
-The extractor only proposes. A fact is replaced only if it is the same user's, still current, and said earlier than the new one. Otherwise both stay, so a wrong proposal cannot reach another user or undo something newer.
+The extractor only proposes. A fact is replaced only if it is the same user's, still current, said earlier than the new one, and not restored since. Otherwise both stay, so a wrong proposal cannot reach another user or undo something newer.
+
+## When something fails
+
+If a reply fails, the user's message is kept. Send the same message again, or go on with another one:
+
+```python
+question = HumanMessage("What can I cook?")
+try:
+    agent.invoke({"messages": [question]}, memory.config("alice", "fourth"))
+except Exception:  # The model timed out, a tool crashed, ...
+    agent.invoke({"messages": [question]}, memory.config("alice", "fourth"))
+```
+
+The message is stored once, and memories are recalled again for the new attempt. Whatever is left of the failed attempt, such as a tool call without a result, is not sent to the model. The message object got its id in the first call. If you build it again, give it the same id and the same text. If the error came before the message could be stored, only sending it again keeps it. An id that already belongs to something else is refused with a `ValueError`.
+
+Two limits:
+
+- A call that is cancelled before the model is called may leave its message in the thread. It then goes out with the next message.
+- If a turn fails, a `HumanMessage` that other middleware added after the last model call, or put in place of the user's own message, may be stored as the user's.
+
+If only saving the facts fails, the user still gets the reply, and the message says so. Try it again on its own:
+
+```python
+for event in memory.events("alice", "fourth"):
+    if event.extraction_failed:
+        remembering.extract("alice", event.id)
+```
+
+`extract` raises if it fails again. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
+
+A user's message without a reply has `event.answered_by` set to `None`. The LangGraph thread is only a cache of these events: if you delete it, or memory fails before a turn begins, the conversation goes on from the turns that have a reply, as plain text without tool calls.
 
 ## Develop
 

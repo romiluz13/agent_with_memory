@@ -13,11 +13,12 @@ from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddlewar
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.mongodb import MongoDBSaver
+from langgraph.types import Command
 from pydantic import Field
 from pymongo import MongoClient
 from pymongo.database import Database
@@ -59,7 +60,20 @@ def weather() -> str:
     return "TOOL RESULT"
 
 
+def down(*replies: AIMessage | str) -> Iterator[AIMessage | str]:
+    """The replies of a model that stops working after these."""
+    yield from replies
+    raise RuntimeError("the model is down")
+
+
 LOOK_UP = AIMessage("LET ME LOOK", tool_calls=[{"name": "weather", "args": {}, "id": "1"}])
+
+
+class Nudge(AgentMiddleware[Any, Any, Any]):
+    """Speaks as the user in the middle of a turn, as other middleware may."""
+
+    def before_model(self, state: Any, runtime: Any) -> dict[str, Any]:
+        return {"messages": [HumanMessage("Be brief.")]}
 
 
 def ask_first() -> HumanInTheLoopMiddleware[Any, Any, Any]:
@@ -157,18 +171,43 @@ class Chat:
         )
 
     def say(
-        self, text: str | HumanMessage, user: str = "alice", conversation: str = "first"
+        self,
+        said: str | HumanMessage | Sequence[AnyMessage],
+        user: str = "alice",
+        conversation: str = "first",
     ) -> dict[str, Any]:
-        message = HumanMessage(text) if isinstance(text, str) else text
+        if isinstance(said, str):
+            said = HumanMessage(said)
+        messages: list[AnyMessage | dict[str, Any]] = (
+            [said] if isinstance(said, HumanMessage) else [*said]
+        )
         result: dict[str, Any] = self.agent.invoke(
-            {"messages": [message]}, self.memory.config(user, conversation)
+            {"messages": messages}, self.memory.config(user, conversation)
         )
         return result
+
+    def fail(
+        self,
+        said: str | HumanMessage | Sequence[AnyMessage],
+        user: str = "alice",
+        conversation: str = "first",
+    ) -> None:
+        """Say something while the model is down. Afterwards it is up again."""
+        self.use(replies=down())
+        with pytest.raises(RuntimeError, match="the model is down"):
+            self.say(said, user, conversation)
+        self.use()
 
     def recalled(self, text: str = "Hello", user: str = "alice") -> list[str]:
         """The memories that the model is sent with this message, without their dates."""
         self.say(text, user, conversation="asking")
         return re.findall(r"^- \S+ \S+ UTC.*?: (.*)$", self.model.last_request, re.MULTILINE)
+
+
+def approve(chat: Chat, conversation: str) -> None:
+    """Let alice's paused turn go on."""
+    decision = Command[Any](resume={"decisions": [{"type": "approve"}]})
+    chat.agent.invoke(decision, chat.memory.config("alice", conversation))
 
 
 def wait_until(condition: Callable[[], object]) -> None:

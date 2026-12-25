@@ -1,15 +1,17 @@
 import json
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, assert_never
 
 from bson import ObjectId
 from langchain_core.embeddings import Embeddings
-from langchain_core.messages import AnyMessage, HumanMessage
+from langchain_core.messages import AnyMessage
 from langchain_core.runnables import RunnableConfig
 from pymongo import ASCENDING, DESCENDING
 from pymongo.collection import Collection
+from pymongo.errors import DuplicateKeyError
 
 from agent_with_memory.search import Search, Searched
 
@@ -49,7 +51,8 @@ class Event:
     role: Literal["user", "assistant"]
     text: str
     time: datetime
-    extraction_failed: bool
+    extraction_failed: bool  # Also true while its facts are being extracted.
+    answered_by: str | None  # The reply's id. None for a message whose turn failed or still runs.
     receipt: Receipt | None  # None for a reply, and for a message that recall has not reached.
 
 
@@ -116,6 +119,8 @@ class Memory:
         newest_first = [("current_since", DESCENDING), ("_id", DESCENDING)]
         self._collection.create_index(["user", "kind", "current", *newest_first])
         self._collection.create_index("changes.replaced_by")
+        self._collection.create_index("source")
+        self._collection.create_index(["user", "conversation", "time"])
         self._search.create_indexes(timeout)
 
     def config(self, user: str, conversation: str) -> RunnableConfig:
@@ -136,33 +141,78 @@ class Memory:
             "Call the agent with memory.config(user, conversation)."
         )
 
-    def remember(self, user: str, conversation: str, message: AnyMessage) -> None:
-        """Store a message as an event."""
-        event = {
+    def remember(self, user: str, conversation: str, *messages: AnyMessage) -> None:
+        """Store what the user said in one turn. A message that is already stored stays as it is."""
+        now = datetime.now(UTC)
+        for place, message in enumerate(messages):
+            # A moment apart, so that a message can correct the one before it.
+            time = now + timedelta(milliseconds=place)
+            self._store_event(user, conversation, "user", message, time)
+
+    def remember_reply(
+        self, user: str, conversation: str, reply: AnyMessage, turn: Sequence[str]
+    ) -> None:
+        """Store the reply to the user's messages `turn`. This completes the turn."""
+        self._store_event(user, conversation, "assistant", reply, datetime.now(UTC))
+        self._collection.update_many(
+            {"_id": {"$in": turn}, "kind": "event", "user": user},
+            {"$set": {"answered_by": reply.id}},
+        )
+
+    def note_added(self, user: str, source: str, message_ids: Sequence[str]) -> None:
+        """Record which messages in the turn of `source` look like the user's and are not."""
+        self._collection.update_one(
+            {"_id": source, "kind": "event", "user": user}, {"$set": {"added": message_ids}}
+        )
+
+    def added(self, user: str, source: str) -> list[str]:
+        """The ids that `note_added` recorded."""
+        event = self._collection.find_one({"_id": source, "kind": "event", "user": user})
+        return list(event.get("added", [])) if event else []
+
+    def _store_event(
+        self, user: str, conversation: str, role: str, message: AnyMessage, time: datetime
+    ) -> None:
+        said = {
             "_id": message.id,
             "kind": "event",
             "user": user,
             "conversation": conversation,
-            "role": "user" if isinstance(message, HumanMessage) else "assistant",
+            "role": role,
             "text": message.text,
-            "time": datetime.now(UTC),
         }
+        event = {**said, "time": time}
         self._search.add_vectors([event])
-        self._collection.insert_one(event)
+        with suppress(DuplicateKeyError):
+            # The id comes from the caller, so finding it is not enough: all of `said` must match.
+            self._collection.update_one(said, {"$setOnInsert": event}, upsert=True)
+            return
+        raise ValueError(
+            f"The message id {message.id!r} is already taken by something else. "
+            "Send the message with a new id, or without one."
+        )
 
-    def remember_facts(self, user: str, source: str, facts: Sequence[NewFact]) -> None:
-        """Store facts found in the event `source`, which must be this user's own.
+    def set_facts(self, user: str, source: str, facts: Sequence[NewFact]) -> None:
+        """Store the facts found in the user's message `source`, and no others from that message.
 
-        `replaces` is only a proposal. Of the facts it names, those that are this user's, current
-        and said earlier are replaced. The others stay as they are.
+        A fact that an earlier attempt found too stays as it is. Its other facts are deleted, and
+        what they replaced is current again. But once a later message or the user has changed one of
+        the message's facts, nothing here changes: that was decided with more knowledge.
+
+        `replaces` is only a proposal. Of the facts it names, those that are this user's, current,
+        said earlier and not restored since are replaced. The others stay as they are.
         """
         event = self._own_event(user, source)
-        if not facts:
+        earlier = self._facts_from(user, source)
+        if any(fact["changes"] for fact in earlier):
+            self._mark_extraction(user, source, failed=False)
             return
+        stored = {fact["_id"] for fact in earlier}
+        known = {fact["text"]: fact["_id"] for fact in earlier}
         now = datetime.now(UTC)
         documents = [
             {
-                "_id": str(ObjectId()),
+                "_id": known.pop(fact.text, None) or str(ObjectId()),
                 "kind": "fact",
                 "user": user,
                 "text": fact.text,
@@ -174,24 +224,44 @@ class Memory:
             }
             for fact in facts
         ]
-        self._search.add_vectors(documents)
         # Stored before the old facts are closed, so that a crash in between loses nothing.
-        self._collection.insert_many(documents)
-        for fact, document in zip(facts, documents, strict=True):
-            if fact.replaces:
+        if new := [document for document in documents if document["_id"] not in stored]:
+            self._search.add_vectors(new)
+            self._collection.insert_many(new)
+        replaces = {d["_id"]: f.replaces for d, f in zip(documents, facts, strict=True)}
+        for fact_id in stored:
+            self._reopen(user, fact_id, apart_from=replaces.get(fact_id, ()))
+        if gone := stored - replaces.keys():
+            self._collection.delete_many({"_id": {"$in": [*gone]}, "kind": "fact", "user": user})
+        for fact_id, replaced in replaces.items():
+            if replaced:
                 self._collection.update_many(
                     {
-                        "_id": {"$in": fact.replaces},
+                        "_id": {"$in": replaced},
                         "kind": "fact",
                         "user": user,
                         "current": True,
                         "time": {"$lt": event["time"]},
+                        # The last change of a current fact is that the user restored it.
+                        "changes.time": {"$not": {"$gte": event["time"]}},
                     },
                     {
                         "$set": {"current": False},
-                        "$push": {"changes": {"time": now, "replaced_by": document["_id"]}},
+                        "$push": {"changes": {"time": now, "replaced_by": fact_id}},
                     },
                 )
+        self._mark_extraction(user, source, failed=False)
+
+    def _facts_from(self, user: str, source: str) -> list[dict[str, Any]]:
+        """The facts that came from one message, current or not."""
+        return list(self._collection.find({"kind": "fact", "user": user, "source": source}))
+
+    def _reopen(self, user: str, fact_id: str, apart_from: Sequence[str]) -> None:
+        """Make current again what a fact replaced, apart from these."""
+        self._collection.update_many(
+            {"_id": {"$nin": apart_from}, "kind": "fact", "user": user, **_closed_by([fact_id])},
+            {"$set": {"current": True}, "$pop": {"changes": 1}},
+        )
 
     def restore(self, user: str, fact_id: str) -> None:
         """Make a replaced fact current again. The fact that replaced it stays current too."""
@@ -206,20 +276,45 @@ class Memory:
         if not result.matched_count:
             raise ValueError(f"User {user!r} has no replaced fact {fact_id!r}.")
 
-    def mark_extraction_failed(self, user: str, source: str) -> None:
-        """Record on the event that its facts were not saved."""
-        self._collection.update_one(
-            {"_id": source, "kind": "event", "user": user}, {"$set": {"extraction_failed": True}}
-        )
+    def start_extraction(self, user: str, source: str) -> tuple[str, str | None, list[Fact]]:
+        """What an extractor needs for the user's message `source`.
 
-    def recall(self, user: str, source: str, mode: Mode = "facts") -> list[Fact | Event]:
-        """Choose the memories to send with the user's message `source`, and store the receipt.
-
-        "facts" gives the user's current facts, "log" gives messages from their other conversations,
-        and "none" gives nothing. The newest come first, then what search finds for the message.
-        The newest are read from the collection, because the search indexes lag behind it.
+        Gives its text, the reply before it, and the facts that are current apart from what the
+        message itself has changed. The message counts as failed until `set_facts` is done, so that
+        a crash in between shows too.
         """
         event = self._own_event(user, source)
+        self._mark_extraction(user, source, failed=True)
+        replies = {
+            "kind": "event",
+            "user": user,
+            "conversation": event["conversation"],
+            "role": "assistant",
+            "time": {"$lt": event["time"]},
+        }
+        previous = self._newest(replies, "time", 1)
+        own = [fact["_id"] for fact in self._facts_from(user, source)]
+        others = {"kind": "fact", "user": user, "_id": {"$nin": own}}
+        facts = self._newest(
+            {**others, "$or": [{"current": True}, _closed_by(own)]}, "current_since"
+        )
+        return event["text"], previous[0]["text"] if previous else None, [_fact(f) for f in facts]
+
+    def _mark_extraction(self, user: str, source: str, *, failed: bool) -> None:
+        self._collection.update_one(
+            {"_id": source, "kind": "event", "user": user},
+            {"$set": {"extraction_failed": failed}},
+        )
+
+    def recall(self, user: str, turn: Sequence[str], mode: Mode = "facts") -> list[Fact | Event]:
+        """Choose the memories for the user's messages `turn`, and store the receipt on the last.
+
+        "facts" gives the user's current facts, "log" gives messages from their other conversations,
+        and "none" gives nothing. The newest come first, then what search finds for the messages.
+        The newest are read from the collection, because the search indexes lag behind it.
+        """
+        events = [self._own_event(user, id) for id in turn]
+        text = "\n".join(event["text"] for event in events)
         newest: list[dict[str, Any]] = []
         found: list[dict[str, Any]] = []
         searched: Searched = "unused"
@@ -227,13 +322,13 @@ class Memory:
             case "facts":
                 facts = _current_facts(user)
                 newest = self._newest(facts, "current_since", FACTS)
-                found, searched = self._search.find(event["text"], facts, FACTS)
+                found, searched = self._search.find(text, facts, FACTS)
             case "log":
-                elsewhere = {"$ne": event["conversation"]}
-                events = {"kind": "event", "user": user, "conversation": elsewhere}
+                elsewhere = {"$ne": events[-1]["conversation"]}
+                others = {"kind": "event", "user": user, "conversation": elsewhere}
                 with_text = {"text": {"$regex": r"\S"}}  # A picture alone has none.
-                newest = self._newest(events | with_text, "time", EVENTS)
-                found, searched = self._search.find(event["text"], events, EVENTS)
+                newest = self._newest(others | with_text, "time", EVENTS)
+                found, searched = self._search.find(text, others, EVENTS)
             case "none":
                 pass
             case _:
@@ -247,7 +342,7 @@ class Memory:
             for id in chosen
         ]
         self._collection.update_one(
-            {"_id": source, "kind": "event", "user": user},
+            {"_id": turn[-1], "kind": "event", "user": user},
             {"$set": {"receipt": {"mode": mode, "search": searched, "memories": seen}}},
         )
         return [_memory(document) for document in chosen.values()]
@@ -299,8 +394,25 @@ class Memory:
         )
         return [_event(document) for document in found.sort("time", ASCENDING)]
 
+    def completed_turns(
+        self, user: str, conversation: str, apart_from: Sequence[str] = ()
+    ) -> list[Event]:
+        """The user's messages that have a reply, each turn followed by it, in order of the replies.
+
+        A turn with a message from `apart_from` goes without that message, or altogether if it had
+        no other.
+        """
+        events = self.events(user, conversation)
+        asked: dict[str, list[Event]] = {}
+        for event in events:
+            if event.answered_by and event.id not in apart_from:
+                asked.setdefault(event.answered_by, []).append(event)
+        return [
+            event for reply in events if reply.id in asked for event in (*asked[reply.id], reply)
+        ]
+
     def _own_event(self, user: str, event_id: str) -> dict[str, Any]:
-        mine = {"_id": event_id, "kind": "event", "user": user}
+        mine = {"_id": event_id, "kind": "event", "user": user, "role": "user"}
         event: dict[str, Any] | None = self._collection.find_one(mine)
         if event is None:
             raise ValueError(f"User {user!r} has no message {event_id!r}.")
@@ -314,6 +426,13 @@ class Memory:
 
 def _current_facts(user: str) -> dict[str, Any]:
     return {"kind": "fact", "user": user, "current": True}
+
+
+def _closed_by(facts: list[str]) -> dict[str, Any]:
+    """Matches a fact that is not current because one of these facts was the last to replace it."""
+    last = {"$in": [{"$last": "$changes.replaced_by"}, {"$literal": facts}]}
+    # The first condition alone would also match an earlier change. It is here for its index.
+    return {"changes.replaced_by": {"$in": facts}, "current": False, "$expr": last}
 
 
 def _memory(document: dict[str, Any]) -> Fact | Event:
@@ -331,6 +450,7 @@ def _event(document: dict[str, Any]) -> Event:
         text=document["text"],
         time=document["time"],
         extraction_failed=document.get("extraction_failed", False),
+        answered_by=document.get("answered_by"),
         receipt=receipt,
     )
 

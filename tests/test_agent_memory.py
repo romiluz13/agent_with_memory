@@ -1,24 +1,16 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from typing import Any
 
 import pytest
-from conftest import LOOK_UP, Chat, ask_first, scripted_extractor, weather
-from langchain.agents.middleware import AgentMiddleware
+from conftest import LOOK_UP, Chat, Nudge, approve, ask_first, scripted_extractor, weather
 from langchain_core.messages import HumanMessage
-from langgraph.types import Command
 from pymongo.database import Database
 from raw_scan import places_holding
 
 from agent_with_memory import Fact, Mode, NewFact
-
-
-def approve(chat: Chat, conversation: str) -> None:
-    """Let alice's paused turn go on."""
-    decision = Command[Any](resume={"decisions": [{"type": "approve"}]})
-    chat.agent.invoke(decision, chat.memory.config("alice", conversation))
 
 
 def set_time(db: Database[dict[str, Any]], text: str, time: datetime) -> None:
@@ -202,28 +194,15 @@ def test_only_the_users_own_words_become_facts(chat: Chat) -> None:
     assert facts == ["Then I stay home.", "Is it raining?"]
 
 
-def test_after_a_failed_turn_there_is_no_previous_reply(chat: Chat) -> None:
-    def model_is_down() -> Iterator[str]:
-        raise RuntimeError("the model is down")
-        yield
-
+def test_after_a_failed_turn_the_previous_reply_is_the_last_one_given(chat: Chat) -> None:
     chat.say("Hello")
-    chat.use(replies=model_is_down())
-    with pytest.raises(RuntimeError, match="the model is down"):
-        chat.say("Are you there?")
+    chat.fail("Are you there?")
     extractor = RememberEverything()
     chat.use(extractor)
 
     chat.say("I live in Paris.")
 
-    assert extractor.received == [("I live in Paris.", None)]
-
-
-class Nudge(AgentMiddleware[Any, Any, Any]):
-    """Speaks as the user in the middle of a turn, as other middleware may."""
-
-    def before_model(self, state: Any, runtime: Any) -> dict[str, Any]:
-        return {"messages": [HumanMessage("Be brief.")]}
+    assert extractor.received == [("I live in Paris.", "ok")]
 
 
 def test_a_message_added_during_the_turn_is_not_taken_for_the_users(chat: Chat) -> None:
@@ -250,6 +229,19 @@ def test_a_turn_that_pauses_for_approval_still_knows_the_users_message(chat: Cha
     assert extractor.received == [("Is it raining?", None)]
 
 
+def test_a_resumed_turn_finds_its_memories_although_another_message_was_added(chat: Chat) -> None:
+    chat.say("I live in Paris.")
+    others = [Nudge(), ask_first()]
+    chat.use(replies=[LOOK_UP, "Rain."], tools=[weather], others=others)
+    chat.say("Is it raining?", conversation="second")
+
+    approve(chat, "second")
+
+    before, after = chat.model.requests
+    assert "Lives in Paris" in before[0].text and before[1].text == "Be brief."
+    assert after[0] == before[0]
+
+
 @pytest.mark.parametrize("mode", ["facts", "log"])
 def test_a_resumed_turn_is_sent_the_memories_it_began_with(
     chat: Chat, db: Database[dict[str, Any]], mode: Mode
@@ -259,16 +251,16 @@ def test_a_resumed_turn_is_sent_the_memories_it_began_with(
     _, paris = chat.memory.current_facts("alice")
     chat.use(replies=[LOOK_UP, "Rain."], tools=[weather], others=[ask_first()], mode=mode)
     chat.say("Is it raining?", conversation="second")
-    asked = chat.memory.events("alice", "second")
+    [asked] = chat.memory.events("alice", "second")
 
     chat.memory.remember("alice", "third", HumanMessage("I live in Rome.", id="moved"))
-    chat.memory.remember_facts("alice", "moved", [NewFact("Lives in Rome", replaces=(paris.id,))])
+    chat.memory.set_facts("alice", "moved", [NewFact("Lives in Rome", replaces=(paris.id,))])
     approve(chat, "second")
 
     before, after = chat.model.requests
     assert "Paris" in before[0].text and "cat" in before[0].text
     assert after[0] == before[0]
-    assert chat.memory.events("alice", "second")[:1] == asked
+    assert chat.memory.events("alice", "second")[0].receipt == asked.receipt
     assert places_holding("Lives in Paris", db) == {"memory.text"}
 
 
@@ -363,13 +355,12 @@ def test_a_fact_comes_only_from_a_message_of_its_user(chat: Chat) -> None:
 
     for user, source in [("bob", said.id), ("alice", fact.id)]:
         with pytest.raises(ValueError, match="no message"):
-            chat.memory.remember_facts(user, source, [NewFact("Has a cat")])
+            chat.memory.set_facts(user, source, [NewFact("Has a cat")])
 
-    chat.memory.remember_facts("alice", said.id, [NewFact("Has a cat")])
-    assert [fact.text for fact in chat.memory.current_facts("alice")] == [
-        "Has a cat",
-        "Lives in Paris",
-    ]
+    assert chat.memory.current_facts("alice") == [fact]
+    assert chat.memory.current_facts("bob") == []
+    chat.memory.set_facts("alice", said.id, [NewFact("Has a cat")])
+    assert [fact.text for fact in chat.memory.current_facts("alice")] == ["Has a cat"]
 
 
 def test_memory_is_set_apart_from_what_the_user_said(
@@ -579,11 +570,10 @@ def test_only_a_fact_said_earlier_can_be_replaced(chat: Chat) -> None:
     chat.say("I live in Paris.")
     earlier, _, same, _ = chat.memory.events("alice", "first")
     [paris] = chat.memory.current_facts("alice")
+    rome = NewFact("Lives in Rome", replaces=(paris.id,))
 
-    for said in (earlier, same):
-        chat.memory.remember_facts(
-            "alice", said.id, [NewFact("Lives in Rome", replaces=(paris.id,))]
-        )
+    chat.memory.set_facts("alice", earlier.id, [rome])
+    chat.memory.set_facts("alice", same.id, [NewFact("Lives in Paris"), rome])
 
     assert [fact.text for fact in chat.memory.current_facts("alice")] == [
         "Lives in Rome",
@@ -595,12 +585,13 @@ def test_only_a_fact_said_earlier_can_be_replaced(chat: Chat) -> None:
 def test_a_fact_saved_late_can_be_replaced_by_what_was_said_after_it(chat: Chat) -> None:
     chat.say("Hello")
     chat.say("I have a cat.")
-    first, _, second, _ = chat.memory.events("alice", "first")
+    chat.say("Bye")
+    first, _, _, _, last, _ = chat.memory.events("alice", "first")
 
-    chat.memory.remember_facts("alice", first.id, [NewFact("Lives in Paris")])
+    chat.memory.set_facts("alice", first.id, [NewFact("Lives in Paris")])
     paris, cat = chat.memory.current_facts("alice")
     assert (paris.text, cat.text) == ("Lives in Paris", "Has a cat"), "the newest to be current"
-    chat.memory.remember_facts("alice", second.id, [NewFact("Lives in Rome", replaces=(paris.id,))])
+    chat.memory.set_facts("alice", last.id, [NewFact("Lives in Rome", replaces=(paris.id,))])
 
     assert [fact.text for fact in chat.memory.current_facts("alice")] == [
         "Lives in Rome",

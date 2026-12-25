@@ -5,7 +5,16 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
-from conftest import LOOK_UP, MONGODB_URI, Chat, Document, ask_first, scripted_extractor, weather
+from conftest import (
+    LOOK_UP,
+    MONGODB_URI,
+    Chat,
+    Document,
+    ask_first,
+    down,
+    scripted_extractor,
+    weather,
+)
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.types import Command
@@ -16,16 +25,18 @@ from pymongo.monitoring import CommandListener
 from agent_with_memory import Memory, NewFact
 
 
-async def ainvoke(chat: Chat, text: str, conversation: str) -> str:
+async def ainvoke(chat: Chat, said: str | HumanMessage, conversation: str) -> str:
+    message = HumanMessage(said) if isinstance(said, str) else said
     result = await chat.agent.ainvoke(
-        {"messages": [HumanMessage(text)]}, chat.memory.config("alice", conversation)
+        {"messages": [message]}, chat.memory.config("alice", conversation)
     )
     return str(result["messages"][-1].text)
 
 
-async def astream(chat: Chat, text: str, conversation: str) -> str:
+async def astream(chat: Chat, said: str | HumanMessage, conversation: str) -> str:
+    message = HumanMessage(said) if isinstance(said, str) else said
     stream = chat.agent.astream(
-        {"messages": [HumanMessage(text)]},
+        {"messages": [message]},
         chat.memory.config("alice", conversation),
         stream_mode="messages",
         version="v2",
@@ -73,6 +84,31 @@ async def test_async_callers_get_memory_without_blocking_the_event_loop(
             ("user", "Where should I eat?"),
             ("assistant", "Try the bistro."),
         ]
+
+
+@pytest.mark.parametrize("ask", [ainvoke, astream])
+async def test_async_callers_can_try_a_failed_turn_again(
+    db: Database[Document], ask: Callable[[Chat, str | HumanMessage, str], Awaitable[str]]
+) -> None:
+    mongodb = ThreadRecorder()
+    with MongoClient[Document](MONGODB_URI, event_listeners=[mongodb]) as client:
+        chat = Chat(Memory(client[db.name]["memory"]), MongoDBSaver(client, db.name))
+        await ask(chat, "Hello", "first")
+        question = HumanMessage("Where should I eat?")
+        chat.use(replies=down())
+        with pytest.raises(RuntimeError, match="the model is down"):
+            await ask(chat, question, "first")
+        chat.use(replies=["ok", "Try the bistro."])
+        await ask(chat, "I live in Paris.", "second")
+        mongodb.threads.clear()
+
+        reply = await ask(chat, question, "first")
+
+        assert reply == "Try the bistro.", "the turns read back are not streamed"
+        hello, ok, asked = chat.model.requests[-1]
+        assert (hello.text, ok.text) == ("Hello", "ok")
+        assert "Lives in Paris" in asked.text
+        assert threading.get_ident() not in mongodb.threads
 
 
 async def test_a_resumed_turn_reads_its_memories_without_blocking_the_event_loop(

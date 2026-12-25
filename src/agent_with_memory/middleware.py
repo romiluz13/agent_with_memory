@@ -9,6 +9,7 @@ from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.runtime import Runtime
+from langgraph.types import Overwrite
 
 from agent_with_memory.memory import Event, Fact, Memory, Mode, NewFact
 
@@ -24,6 +25,8 @@ LOG_INTRO = (
 )
 # In log mode, so that one long pasted text does not fill every later request.
 EVENT_CHARACTERS = 2000
+# Marks a message in the thread whose turn has begun. One that the caller sends again has no mark.
+BEGUN = "agent_with_memory_begun"
 
 
 class Extractor(Protocol):
@@ -42,20 +45,27 @@ class Extractor(Protocol):
 
 
 class TurnState(AgentState[Any]):
-    """What this middleware keeps for one turn. Neither field is returned to the caller."""
+    """What this middleware keeps for one turn. No field is returned to the caller."""
 
-    # Chosen once: other middleware may add a HumanMessage later in the turn. Checkpointed, so
-    # that a turn which pauses still knows it.
-    current_id: NotRequired[Annotated[str, PrivateStateAttr]]
+    # The ids of the user's messages in this turn, and empty once their reply is stored. Chosen
+    # once: other middleware may add a HumanMessage later in the turn. Checkpointed, so that a turn
+    # which pauses still knows them, and the next one knows whether this one was completed. None
+    # is the same as no value: the thread is new or was emptied.
+    turn: NotRequired[Annotated[list[str] | None, PrivateStateAttr]]
     # Never checkpointed, because deleting a memory would not reach old checkpoints.
     recalled: NotRequired[Annotated[list[Fact | Event], UntrackedValue, PrivateStateAttr]]
+    # Why the turn could not begin.
+    error: NotRequired[Annotated[Exception, UntrackedValue, PrivateStateAttr]]
 
 
 class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     """Gives a LangChain agent memory across conversations.
 
-    Before a turn it stores the user's message and recalls memories for it. Each model request
+    Before a turn it stores the user's messages and recalls memories for them. Each model request
     carries those memories. After the reply it stores the reply and extracts new facts.
+
+    If a turn fails, send the same message again, or go on with another one. Either way the failed
+    attempt is not part of the conversation. If only the extraction failed, call `extract`.
 
     `mode` decides only what a request carries: "facts", "log" for messages from the user's other
     conversations, or "none". Messages and facts are stored in every mode.
@@ -75,10 +85,48 @@ class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
 
     def before_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any]:
         user, conversation = self._owner(runtime)
-        current = [m for m in state["messages"] if isinstance(m, HumanMessage)][-1]
-        self._memory.remember(user, conversation, current)
-        recalled = self._memory.recall(user, str(current.id), self._mode)
-        return {"current_id": current.id, "recalled": recalled}
+        # An error is raised later, by the model call or after_agent. A hook that raises cannot
+        # change the thread, and what this call brought would go out with the next message. The
+        # thread is only a cache, so it is emptied, and the next call builds it again.
+        try:
+            return self._begin_turn(state, user, conversation)
+        except Exception as error:
+            return {"messages": Overwrite([]), "turn": None, "error": error}
+
+    def _begin_turn(self, state: TurnState, user: str, conversation: str) -> dict[str, Any]:
+        messages, open_turn = state["messages"], state.get("turn") or []
+        if open_turn:
+            added = self._memory.added(user, open_turn[-1])
+            messages = [message for message in messages if message.id not in added]
+        # If the call brought nothing new, the whole failed turn is tried again.
+        said = _said_now(messages, open_turn) or [m for m in messages if m.id in open_turn]
+        try:
+            if not said:
+                raise ValueError("There is no new message. If one failed, send it again.")
+            self._memory.remember(user, conversation, *said)
+        except ValueError as refusal:
+            # Read back at once, because in an empty thread a message that has its reply is new,
+            # and sending it once more would answer it again.
+            thread = self._read_back(user, conversation, [])
+            return {"messages": thread, "turn": [], "error": refusal}
+        turn = [str(message.id) for message in said]
+        recalled = self._memory.recall(user, turn, self._mode)
+        begun = [_begun(message) for message in said]
+        update = {"turn": turn, "recalled": recalled}
+        if state.get("turn") == []:
+            return {"messages": begun, **update}
+        is_new = state.get("turn") is None
+        sent = [*messages[: -len(begun)], *begun] if is_new else begun
+        return {"messages": self._read_back(user, conversation, sent), **update}
+
+    def _read_back(self, user: str, conversation: str, sent: Sequence[AnyMessage]) -> Overwrite:
+        """The thread made again from the completed turns in the events, and then what was sent.
+
+        For a thread that is new, deleted or emptied, or whose last turn is open or was refused.
+        """
+        ids = [str(message.id) for message in sent]
+        past = self._memory.completed_turns(user, conversation, apart_from=ids)
+        return Overwrite([*(_message(event) for event in past), *sent])
 
     def wrap_model_call(
         self,
@@ -94,33 +142,37 @@ class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     ) -> ModelResponse[Any]:
         return await handler(await asyncio.to_thread(self._with_memory, request))
 
-    def after_agent(self, state: TurnState, runtime: Runtime[Any]) -> None:
+    def after_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any] | None:
+        turn = _turn(state)  # Raises here if other middleware ended the turn before the model call.
         user, conversation = self._owner(runtime)
-        messages, current_id = state["messages"], state["current_id"]
-        reply = messages[-1]
-        if isinstance(reply, AIMessage):
-            self._memory.remember(user, conversation, reply)
-        try:
-            position = [message.id for message in messages].index(current_id)
-            before = messages[position - 1] if position else None
-            previous_reply = before.text if isinstance(before, AIMessage) else None
-            facts = self._extractor(
-                messages[position].text,
-                previous_reply=previous_reply,
-                current_facts=self._memory.current_facts(user),
-            )
-            self._memory.remember_facts(user, current_id, facts)
-        except Exception:
-            logger.exception("No facts were saved from message %s", current_id)
-            self._memory.mark_extraction_failed(user, current_id)
+        reply = state["messages"][-1]
+        completed = _is_reply(reply)
+        if completed:
+            self._memory.remember_reply(user, conversation, reply, turn)
+        for message_id in turn:
+            try:
+                self.extract(user, message_id)
+            except Exception:
+                logger.exception("No facts were saved from message %s", message_id)
+        return {"turn": []} if completed else None
+
+    def extract(self, user: str, message_id: str) -> None:
+        """Find the facts in one stored message of the user, and store them.
+
+        Every turn ends with this. Call it to try again when an event says `extraction_failed`. It
+        replaces what an earlier attempt stored for the message, and raises if it fails as well.
+        """
+        text, previous_reply, facts = self._memory.start_extraction(user, message_id)
+        found = self._extractor(text, previous_reply=previous_reply, current_facts=facts)
+        self._memory.set_facts(user, message_id, found)
 
     # MongoDB and the extractor block, so every async hook, awrap_model_call too, uses a thread.
 
     async def abefore_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any]:
         return await asyncio.to_thread(self.before_agent, state, runtime)
 
-    async def aafter_agent(self, state: TurnState, runtime: Runtime[Any]) -> None:
-        await asyncio.to_thread(self.after_agent, state, runtime)
+    async def aafter_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.after_agent, state, runtime)
 
     def _owner(self, runtime: Runtime[Any]) -> tuple[str, str]:
         info = runtime.execution_info
@@ -129,11 +181,15 @@ class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     def _with_memory(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
         """Put the recalled memories in the current user message, for this request only."""
         state = cast(TurnState, request.state)
+        carrier = _turn(state)[-1]  # The one that the reply follows.
+        user, _ = self._owner(request.runtime)
+        if added := _added_after(carrier, request.messages):
+            # If this call fails, nothing in the thread tells them from what the user says next.
+            self._memory.note_added(user, carrier, added)
         recalled = state.get("recalled")
         if recalled is None:
             # The turn was paused and has resumed. What it recalled was never checkpointed.
-            user, _ = self._owner(request.runtime)
-            recalled = self._memory.recalled(user, state["current_id"])
+            recalled = self._memory.recalled(user, carrier)
         if not recalled:
             return request
         intro = FACTS_INTRO if isinstance(recalled[0], Fact) else LOG_INTRO
@@ -141,10 +197,60 @@ class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         block = {"type": "text", "text": f"<memory>\n{intro}\n{lines}\n</memory>"}
         return request.override(
             messages=[
-                _with_block(message, block) if message.id == state["current_id"] else message
+                _with_block(message, block) if message.id == carrier else message
                 for message in request.messages
             ]
         )
+
+
+def _turn(state: TurnState) -> list[str]:
+    """The ids of the user's messages in this turn. Raises what kept the turn from beginning."""
+    if error := state.get("error"):
+        raise error
+    if turn := state.get("turn"):
+        return turn
+    # The graph was resumed after such an error, which is never checkpointed.
+    raise ValueError("There is no turn to go on with. Send the message again.")
+
+
+def _said_now(messages: Sequence[AnyMessage], begun: Sequence[str]) -> list[AnyMessage]:
+    """The user's messages that came with this call. `begun` are those of a turn that failed.
+
+    A new message is at the end of the thread. One that is sent again takes its old place there,
+    without the mark.
+    """
+    old = [i for i, m in enumerate(messages) if not isinstance(m, HumanMessage) or m.id in begun]
+    end = old[-1] + 1 if old else 0
+    return [
+        message
+        for i, message in enumerate(messages)
+        if (BEGUN not in message.additional_kwargs if message.id in begun else i >= end)
+    ]
+
+
+def _added_after(message_id: str, messages: Sequence[AnyMessage]) -> list[str]:
+    """The ids of the messages that other middleware added as if the user had said them."""
+    ids = [str(message.id) for message in messages]
+    later = messages[ids.index(message_id) + 1 :] if message_id in ids else []
+    return [str(message.id) for message in later if isinstance(message, HumanMessage)]
+
+
+def _begun(message: AnyMessage) -> AnyMessage:
+    marked = {**message.additional_kwargs, BEGUN: True}
+    return message.model_copy(update={"additional_kwargs": marked})
+
+
+def _is_reply(message: AnyMessage) -> bool:
+    """Whether a turn that ends with this message was answered. A tool's result may be the reply."""
+    if isinstance(message, HumanMessage) or (isinstance(message, AIMessage) and message.tool_calls):
+        return False
+    return bool(message.text.strip())
+
+
+def _message(event: Event) -> AnyMessage:
+    """An event as a message. Providers refuse one without text, such as a picture alone."""
+    text = event.text if event.text.strip() else "[no text]"
+    return (HumanMessage if event.role == "user" else AIMessage)(text, id=event.id)
 
 
 def _line(memory: Fact | Event) -> str:

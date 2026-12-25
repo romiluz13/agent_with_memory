@@ -10,13 +10,14 @@ from uuid import uuid4
 
 import pytest
 from bson import ObjectId
-from conftest import MONGODB_URI, Chat, Document, Meanings, wait_for_search, wait_until
-from langchain_core.messages import AIMessage, HumanMessage
+from conftest import MONGODB_URI, Chat, Document, Meanings, down, wait_for_search, wait_until
+from langchain_core.messages import HumanMessage
 from pymongo import MongoClient
 from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import OperationFailure
 from pymongo.monitoring import CommandListener
+from pymongo.server_api import ServerApi
 
 from agent_with_memory import Memory, Mode, NewFact, Receipt, Seen
 
@@ -177,6 +178,17 @@ def test_facts_replaced_a_moment_ago_leave_no_gaps_in_what_is_found(
     pytest.fail("the index was never behind, so this showed nothing")
 
 
+def test_recall_searches_for_every_message_of_the_turn(chat: Chat, db: Database[Document]) -> None:
+    add_facts(chat, "Allergic to shellfish", "Afraid of dogs")
+    add_facts(chat, *(f"Owns book {n}" for n in range(10)))
+    wait_for_search(db)
+
+    chat.say([HumanMessage("Any shellfish?"), HumanMessage("Any dogs?")], conversation="asking")
+
+    assert "Allergic to shellfish" in chat.model.last_request
+    assert "Afraid of dogs" in chat.model.last_request
+
+
 def test_log_mode_joins_the_newest_messages_with_the_best_matches(
     chat: Chat, db: Database[Document]
 ) -> None:
@@ -271,14 +283,10 @@ def test_without_a_mode_nothing_is_added_and_everything_is_stored(chat: Chat) ->
 def test_the_receipt_is_stored_before_the_model_is_called(
     chat: Chat, db: Database[Document]
 ) -> None:
-    def model_is_down() -> Iterator[AIMessage]:
-        raise RuntimeError("the model is down")
-        yield
-
     old, *_ = add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
     newest = [fact.id for fact in chat.memory.current_facts("alice")[:10]]
     wait_for_search(db)
-    chat.use(replies=model_is_down())
+    chat.use(replies=down())
 
     with pytest.raises(RuntimeError, match="the model is down"):
         chat.recalled("Shellfish")
@@ -298,7 +306,7 @@ def test_recall_is_only_for_a_message_of_its_user(chat: Chat) -> None:
 
     for mode in get_args(Mode):
         with pytest.raises(ValueError, match="no message"):
-            chat.memory.recall("bob", said.id, mode)
+            chat.memory.recall("bob", [said.id], mode)
 
     assert chat.memory.events("alice", "first")[0] == said
 
@@ -341,6 +349,19 @@ def test_a_history_is_read_through_an_index(chat: Chat, db: Database[Document]) 
 
     [history] = [o for o in operations if "$graphLookup" in str(o["command"])]
     assert history["docsExamined"] == 3
+
+
+def test_a_turn_reads_few_documents_of_a_long_history(chat: Chat, db: Database[Document]) -> None:
+    replaced = add_facts(chat, *(f"Owns book {n}" for n in range(50)))
+    add_facts(chat, "Sold all books", replaces=tuple(replaced))
+    add_messages(chat, *(f"Hello {n}" for n in range(50)))
+
+    with profiled(db) as operations:
+        chat.say("I live in Paris.")
+
+    # Not "getmore": that is MongoDB's search process, which follows every write.
+    read = [o["docsExamined"] for o in operations if o["op"] == "query"]
+    assert len(read) > 5 and max(read) <= 10
 
 
 def test_there_are_two_search_indexes_and_creating_them_again_is_harmless(
@@ -413,6 +434,24 @@ def test_without_indexes_the_newest_facts_are_recalled_and_one_warning_says_so(
     [warning] = caplog.records
     assert warning.levelno == logging.WARNING
     assert "memory_text" in warning.message and "create_indexes()" in warning.message
+
+
+def test_a_mongodb_that_refuses_to_list_search_indexes_does_not_end_the_turn(
+    chat: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The strict Stable API has no search, so the refusal is MongoDB's own."""
+    api = ServerApi("1", strict=True)
+    with MongoClient[Document](MONGODB_URI, server_api=api) as client:
+        with pytest.raises(OperationFailure, match="listSearchIndexes"):
+            list(client[db.name]["memory"].list_search_indexes())
+        chat = Chat(Memory(client[db.name]["memory"]), chat.saver)
+        add_facts(chat, "Allergic to shellfish")
+
+        assert chat.recalled("Shellfish") == ["Allergic to shellfish"]
+        assert receipt(chat).search == "unavailable"
+
+    [warning] = caplog.records
+    assert "create_indexes()" in warning.message
 
 
 def test_with_indexes_there_is_no_warning(
