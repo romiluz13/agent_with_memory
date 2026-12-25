@@ -13,10 +13,12 @@ from conftest import (
     ask_first,
     down,
     scripted_extractor,
+    turn_of,
     weather,
 )
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langgraph.types import Overwrite
 from pymongo import MongoClient
@@ -24,6 +26,7 @@ from pymongo.database import Database
 from pymongo.errors import ServerSelectionTimeoutError
 
 from agent_with_memory import Event, Fact, Memory, MemoryMiddleware, NewFact
+from agent_with_memory.turn import Turn
 
 
 def request(chat: Chat) -> list[str]:
@@ -73,7 +76,7 @@ def test_a_retry_recalls_again(chat: Chat) -> None:
     assert "Lives in Paris" in chat.model.last_request
     [paris] = chat.memory.current_facts("alice")
     receipt = chat.memory.events("alice", "first")[0].receipt
-    assert receipt and [seen.id for seen in receipt.memories] == [paris.id]
+    assert receipt and [seen.id for seen in receipt.facts] == [paris.id]
 
 
 @tool
@@ -252,20 +255,28 @@ def test_a_message_that_was_answered_is_refused_and_the_conversation_goes_on(cha
     assert said(chat) == ["Hello", "ok", "Bye", "ok"]
 
 
-def recall_is_down(chat: Chat, db: Database[Document]) -> Chat:
-    class Down(Memory):
-        def recall(self, *args: Any, **kwargs: Any) -> Any:
-            raise ConnectionError("recall is down")
+class MemoryWithout(Memory):
+    """One step of each turn always fails."""
 
-    return Chat(Down(db["memory"]), chat.saver)
+    def __init__(self, step: str, db: Database[Document]) -> None:
+        super().__init__(db["memory"])
+        self._step = step
+
+    def _turn(self, config: RunnableConfig) -> Turn:
+        def fails(*args: Any) -> None:
+            raise ConnectionError(f"{self._step} is down")
+
+        turn = super()._turn(config)
+        setattr(turn, self._step, fails)
+        return turn
+
+
+def recall_is_down(chat: Chat, db: Database[Document]) -> Chat:
+    return Chat(MemoryWithout("recall", db), chat.saver)
 
 
 def writing_is_down(chat: Chat, db: Database[Document]) -> Chat:
-    class Down(Memory):
-        def remember(self, *args: Any, **kwargs: Any) -> None:
-            raise ConnectionError("writing is down")
-
-    return Chat(Down(db["memory"]), chat.saver)
+    return Chat(MemoryWithout("remember", db), chat.saver)
 
 
 def storage_is_down(chat: Chat, db: Database[Document]) -> Chat:
@@ -297,10 +308,10 @@ def test_after_a_turn_that_could_not_begin_the_conversation_goes_on_from_the_com
     home = HumanMessage("I live in Paris.")
 
     broken = breaks(chat, db)
-    chat.memory.thread_key("alice")  # Now, so that the saver has nothing to wait for either.
+    turn_of(chat.memory)  # Now, so that the saver has nothing to wait for either.
     with monkeypatch.context() as patch:
         if breaks is storage_is_down:
-            patch.setattr("agent_with_memory.saver.PATIENCE", 1e-6)
+            patch.setattr("agent_with_memory.time_limits.PATIENCE", 1e-6)
         with pytest.raises((ServerSelectionTimeoutError, ConnectionError, TimeoutError)):
             broken.say(home)
     assert broken.model.requests == []
@@ -588,7 +599,7 @@ def test_the_last_message_of_a_call_carries_the_memories_and_the_receipt(chat: C
     assert last.text.startswith("<memory>") and "Lives in Paris" in last.text
     hello, question, _ = chat.memory.events("alice", "first")
     assert hello.receipt is None
-    assert question.receipt and len(question.receipt.memories) == 1
+    assert question.receipt and len(question.receipt.facts) == 1
 
 
 # A failed extraction

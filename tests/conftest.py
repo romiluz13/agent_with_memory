@@ -24,7 +24,8 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import ConnectionFailure, OperationFailure
 
-from agent_with_memory import Extractor, Fact, Memory, MemoryMiddleware, Mode, NewFact
+from agent_with_memory import Extractor, Fact, Memory, MemoryMiddleware, NewFact
+from agent_with_memory.turn import Turn
 
 MONGODB_URI = os.environ.get("MONGODB_URI", "mongodb://127.0.0.1:27017/?directConnection=true")
 
@@ -160,13 +161,12 @@ class Chat:
         replies: Iterable[AIMessage | str] = ("ok",) * 9,
         tools: Sequence[BaseTool] = (),
         others: Sequence[AgentMiddleware[Any, Any, Any]] = (),
-        mode: Mode = "facts",
     ) -> None:
         self.model = ScriptedModel(messages=iter(replies))
         self.agent = create_agent(
             self.model,
             tools,
-            middleware=[MemoryMiddleware(self.memory, extractor, mode), *others],
+            middleware=[MemoryMiddleware(self.memory, extractor), *others],
             checkpointer=self.saver,
         )
 
@@ -202,6 +202,18 @@ class Chat:
         """The memories that the model is sent with this message, without their dates."""
         self.say(text, user, conversation="asking")
         return re.findall(r"^- \S+ \S+ UTC.*?: (.*)$", self.model.last_request, re.MULTILINE)
+
+
+def extract(chat: Chat, message_id: str, *facts: NewFact, user: str = "alice") -> None:
+    """Extract from a stored message again, and find these facts in it."""
+    MemoryMiddleware(chat.memory, lambda message, **context: facts).extract(user, message_id)
+
+
+def turn_of(memory: Memory, user: str = "alice", conversation: str = "first") -> Turn:
+    """A turn that begins now, as the middleware gets it, for what an agent cannot show."""
+    config = memory.config(user, conversation)
+    memory.saver().get_tuple(config)  # LangGraph does this when a run begins.
+    return memory._turn(config)
 
 
 def approve(chat: Chat, conversation: str) -> None:

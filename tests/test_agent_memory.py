@@ -5,17 +5,17 @@ from threading import Barrier
 from typing import Any
 
 import pytest
-from conftest import LOOK_UP, Chat, Nudge, approve, ask_first, scripted_extractor, weather
+from conftest import LOOK_UP, Chat, Nudge, approve, ask_first, extract, scripted_extractor, weather
 from langchain_core.messages import HumanMessage
 from pymongo.database import Database
 from raw_scan import places_holding
 
-from agent_with_memory import Fact, Mode, NewFact
+from agent_with_memory import Fact, NewFact
 
 
 def set_time(db: Database[dict[str, Any]], text: str, time: datetime) -> None:
     """Pretend that a fact was said at another time."""
-    assert db["memory"].update_one({"text": text}, {"$set": {"time": time}}).matched_count
+    assert db["memory"].update_one({"statement": text}, {"$set": {"time": time}}).matched_count
 
 
 def test_a_stated_fact_is_in_the_very_next_turn_of_another_conversation(chat: Chat) -> None:
@@ -35,7 +35,7 @@ def test_recalled_text_is_in_no_raw_checkpoint(chat: Chat, db: Database[dict[str
 
     assert "Lives in Paris" in chat.model.last_request
     assert "Lives in Paris" not in str(result)
-    assert places_holding("Lives in Paris", db) == {"memory.text"}
+    assert places_holding("Lives in Paris", db) == {"memory.statement"}
 
 
 def test_a_new_fact_survives_beside_an_existing_one(chat: Chat) -> None:
@@ -242,26 +242,24 @@ def test_a_resumed_turn_finds_its_memories_although_another_message_was_added(ch
     assert after[0] == before[0]
 
 
-@pytest.mark.parametrize("mode", ["facts", "log"])
 def test_a_resumed_turn_is_sent_the_memories_it_began_with(
-    chat: Chat, db: Database[dict[str, Any]], mode: Mode
+    chat: Chat, db: Database[dict[str, Any]]
 ) -> None:
     chat.say("I live in Paris.")
     chat.say("I have a cat.")
-    _, paris = chat.memory.current_facts("alice")
-    chat.use(replies=[LOOK_UP, "Rain."], tools=[weather], others=[ask_first()], mode=mode)
+    chat.use(replies=[LOOK_UP, "Rain."], tools=[weather], others=[ask_first()])
     chat.say("Is it raining?", conversation="second")
     [asked] = chat.memory.events("alice", "second")
 
-    chat.memory.remember("alice", "third", HumanMessage("I live in Rome.", id="moved"))
-    chat.memory.set_facts("alice", "moved", [NewFact("Lives in Rome", replaces=(paris.id,))])
+    Chat(chat.memory).say("I live in Rome.", conversation="third")
+    assert "Lives in Paris" not in [fact.text for fact in chat.memory.current_facts("alice")]
     approve(chat, "second")
 
     before, after = chat.model.requests
     assert "Paris" in before[0].text and "cat" in before[0].text
     assert after[0] == before[0]
     assert chat.memory.events("alice", "second")[0].receipt == asked.receipt
-    assert places_holding("Lives in Paris", db) == {"memory.text"}
+    assert places_holding("Lives in Paris", db) == {"memory.statement"}
 
 
 def test_a_memory_that_is_gone_is_left_out_of_a_resumed_turn(
@@ -272,11 +270,10 @@ def test_a_memory_that_is_gone_is_left_out_of_a_resumed_turn(
     chat.use(replies=[LOOK_UP, LOOK_UP, "Rain."], tools=[weather], others=[ask_first()])
     chat.say("Is it raining?", conversation="second")
 
-    assert db["memory"].delete_one({"text": "Has a cat"}).deleted_count
+    assert db["memory"].delete_one({"statement": "Has a cat"}).deleted_count
     approve(chat, "second")
-    assert (
-        db["memory"].update_one({"text": "Lives in Paris"}, {"$set": {"user": "bob"}}).matched_count
-    )
+    to_bob = {"$set": {"user": "bob"}}
+    assert db["memory"].update_one({"statement": "Lives in Paris"}, to_bob).matched_count
     approve(chat, "second")
 
     before, one_deleted, none_left = (request[0].text for request in chat.model.requests)
@@ -355,11 +352,11 @@ def test_a_fact_comes_only_from_a_message_of_its_user(chat: Chat) -> None:
 
     for user, source in [("bob", said.id), ("alice", fact.id)]:
         with pytest.raises(ValueError, match="no message"):
-            chat.memory.set_facts(user, source, [NewFact("Has a cat")])
+            extract(chat, source, NewFact("Has a cat"), user=user)
 
     assert chat.memory.current_facts("alice") == [fact]
     assert chat.memory.current_facts("bob") == []
-    chat.memory.set_facts("alice", said.id, [NewFact("Has a cat")])
+    extract(chat, said.id, NewFact("Has a cat"))
     assert [fact.text for fact in chat.memory.current_facts("alice")] == ["Has a cat"]
 
 
@@ -572,8 +569,8 @@ def test_only_a_fact_said_earlier_can_be_replaced(chat: Chat) -> None:
     [paris] = chat.memory.current_facts("alice")
     rome = NewFact("Lives in Rome", replaces=(paris.id,))
 
-    chat.memory.set_facts("alice", earlier.id, [rome])
-    chat.memory.set_facts("alice", same.id, [NewFact("Lives in Paris"), rome])
+    extract(chat, earlier.id, rome)
+    extract(chat, same.id, NewFact("Lives in Paris"), rome)
 
     assert [fact.text for fact in chat.memory.current_facts("alice")] == [
         "Lives in Rome",
@@ -588,10 +585,10 @@ def test_a_fact_saved_late_can_be_replaced_by_what_was_said_after_it(chat: Chat)
     chat.say("Bye")
     first, _, _, _, last, _ = chat.memory.events("alice", "first")
 
-    chat.memory.set_facts("alice", first.id, [NewFact("Lives in Paris")])
+    extract(chat, first.id, NewFact("Lives in Paris"))
     paris, cat = chat.memory.current_facts("alice")
     assert (paris.text, cat.text) == ("Lives in Paris", "Has a cat"), "the newest to be current"
-    chat.memory.set_facts("alice", last.id, [NewFact("Lives in Rome", replaces=(paris.id,))])
+    extract(chat, last.id, NewFact("Lives in Rome", replaces=(paris.id,)))
 
     assert [fact.text for fact in chat.memory.current_facts("alice")] == [
         "Lives in Rome",

@@ -1,11 +1,19 @@
-"""The README's Python code, run as written: only the model and the database are the tests' own."""
+"""The README's code runs as written, and it shows all that the package offers.
+
+Only the model and the database are the tests' own.
+"""
 
 import re
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from pkgutil import iter_modules
+from typing import Any, get_args, get_type_hints
 
 from conftest import MONGODB_URI, Document, ScriptedModel
 from pymongo.database import Database
+
+import agent_with_memory
+from agent_with_memory import Extractor, Memory, MemoryMiddleware
 
 README = Path(__file__).parents[1] / "README.md"
 URI = "mongodb://127.0.0.1:27017/?directConnection=true"
@@ -22,7 +30,39 @@ def test_the_readme_code_runs_as_written(db: Database[Document]) -> None:
     names["client"].close()
     assert "I live in Paris." in model.requests[1][-1].text
     assert names["asked"].receipt.search == "text"
-    assert [memory.newest for memory in names["asked"].receipt.memories] == [1]
+    assert [memory.newest for memory in names["asked"].receipt.facts] == [1]
     rome, paris = names["rome"], names["paris"]
     assert (rome.text, paris.text) == ("I live in Rome.", "I live in Paris.")
     assert [change.replaced_by for change in paris.changes] == [rome.id, None]
+
+
+def test_the_readme_shows_every_public_method_of_memory_and_no_other() -> None:
+    public = {name for name in vars(Memory) if not name.startswith("_")}
+
+    assert set(re.findall(r"\bmemory\.(\w+)\(", README.read_text())) == public
+
+
+def met(thing: Any, found: set[type]) -> set[type]:
+    """Adds the package's classes in this type, and those that they hold."""
+    for part in get_args(thing):
+        met(part, found)
+    if getattr(thing, "__module__", "").startswith("agent_with_memory.") and thing not in found:
+        found.add(thing)
+        for held in get_type_hints(thing).values():
+            met(held, found)
+    return found
+
+
+def test_the_package_exports_what_a_developer_meets_and_nothing_else() -> None:
+    methods = [method for name, method in vars(Memory).items() if not name.startswith("_")]
+    methods += [MemoryMiddleware.__init__, MemoryMiddleware.extract, Extractor.__call__]
+    classes: set[type] = {MemoryMiddleware}
+    for method in methods:
+        for type_ in get_type_hints(method).values():
+            met(type_, classes)
+    for _, module, _ in iter_modules(agent_with_memory.__path__):
+        inside = vars(import_module(f"agent_with_memory.{module}")).values()
+        errors = {c for c in inside if isinstance(c, type) and issubclass(c, Exception)}
+        classes |= {error for error in errors if error.__module__.startswith("agent_with_memory.")}
+
+    assert sorted(agent_with_memory.__all__) == sorted(c.__name__ for c in classes)

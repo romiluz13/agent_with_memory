@@ -1,36 +1,32 @@
-"""Hybrid search over the collection of events and facts. Only `Memory` uses it.
+"""Hybrid search over the facts. `Memory` creates its indexes, and a `Turn` searches.
 
 Text search finds shared words, vector search finds shared meaning, and MongoDB joins the two by
-rank. Both indexes hold events and facts, because a free Atlas cluster allows only three.
+rank. Both indexes read the field "statement", which only facts have. A message has its words in
+"text", so no search index holds them, and no vector is stored for them.
 """
 
 import logging
 from contextlib import suppress
 from time import monotonic, sleep
-from typing import Any, Literal
 
 from langchain_core.embeddings import Embeddings
 from pymongo.collection import Collection
 from pymongo.errors import OperationFailure
 from pymongo.operations import SearchIndexModel
 
+from agent_with_memory.documents import Document, Searched
 from agent_with_memory.vectors import MadeByMongoDB, MadeHere
 
 logger = logging.getLogger(__name__)
 
 INDEXES = {"text": "memory_text", "vector": "memory_vector"}
 # What a search may filter by, with the type that the text index needs for an exact match.
-FILTERS = {"kind": "token", "user": "token", "conversation": "token", "current": "boolean"}
+FILTERS = {"kind": "token", "user": "token", "current": "boolean"}
 
 # A query of more than 1,024 words is refused, and a word has at least one character.
 QUERY_CHARACTERS = 1000
 # How many times more to fetch than asked for, because some results turn out to be out of date.
 OVER_FETCH = 5
-
-type Document = dict[str, Any]
-
-# Which searches answered. "unused" means that there was nothing to search for.
-Searched = Literal["hybrid", "text", "vector", "unavailable", "unused"]
 
 
 class Search:
@@ -61,13 +57,13 @@ class Search:
                 )
             sleep(0.1)
 
-    def add_vectors(self, documents: list[Document]) -> None:
-        """Give each document the vector of its text, if they are made here and not by MongoDB."""
+    def add_vectors(self, facts: list[Document]) -> None:
+        """Give each fact the vector of its statement, if they are made here and not by MongoDB."""
         if self._vectors:
-            self._vectors.add_to(documents)
+            self._vectors.add_to(facts)
 
     def find(self, text: str, where: Document, limit: int) -> tuple[list[Document], Searched]:
-        """The documents that satisfy `where`, those that fit the text best first.
+        """The facts that satisfy `where`, those that fit the text best first.
 
         The indexes lag behind the collection, so a fact that was just replaced still looks current
         to them. `where` is therefore matched again, on the documents as they are now.
@@ -120,7 +116,7 @@ class Search:
             self._warned = True
             how = {"text": "by words", "vector": "by meaning"}
             logger.warning(
-                "Old memories are not found %s until these search indexes are ready: %s. "
+                "Old facts are not found %s until these search indexes are ready: %s. "
                 "Create them with memory.create_indexes().",
                 " or ".join(how[kind] for kind in sorted(self._missing)),
                 _names(self._missing),
@@ -152,7 +148,7 @@ def _both_ends(text: str) -> str:
 
 def _text_index() -> SearchIndexModel:
     filters = {path: {"type": type_} for path, type_ in FILTERS.items()}
-    fields = {"text": {"type": "string"}, **filters}
+    fields = {"statement": {"type": "string"}, **filters}
     return SearchIndexModel({"mappings": {"dynamic": False, "fields": fields}}, INDEXES["text"])
 
 
@@ -162,15 +158,8 @@ def _vector_index(vectors: Document) -> SearchIndexModel:
 
 
 def _text_stage(query: str, where: Document) -> Document:
-    """`$search` has its own filter language, so `where` is translated: values and `$ne` only."""
-    matches: Document = {
-        "must": [{"text": {"path": "text", "query": query}}],
-        "filter": [],
-        "mustNot": [],
-    }
-    for path, value in where.items():
-        if isinstance(value, dict):
-            matches["mustNot"].append({"equals": {"path": path, "value": value["$ne"]}})
-        else:
-            matches["filter"].append({"equals": {"path": path, "value": value}})
+    """`$search` has its own filter language, so `where` is translated. It may hold only values."""
+    words = {"text": {"path": "statement", "query": query}}
+    filters = [{"equals": {"path": path, "value": value}} for path, value in where.items()]
+    matches = {"must": [words], "filter": filters}
     return {"$search": {"index": INDEXES["text"], "compound": matches}}

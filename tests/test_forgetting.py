@@ -12,7 +12,18 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from conftest import LOOK_UP, MONGODB_URI, Chat, Document, Meanings, approve, ask_first, weather
+from conftest import (
+    LOOK_UP,
+    MONGODB_URI,
+    Chat,
+    Document,
+    Meanings,
+    approve,
+    ask_first,
+    extract,
+    turn_of,
+    weather,
+)
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import START, MessagesState, StateGraph
@@ -23,7 +34,8 @@ from raw_scan import places_holding
 
 from agent_with_memory import Fact, ForgottenError, Memory, NewFact, PreviewChangedError
 
-EVERYWHERE = {"memory.text", "checkpoints.checkpoint", "checkpoint_writes.value"}
+IN_MEMORY = {"memory.text", "memory.statement"}  # A message, and a fact.
+EVERYWHERE = {*IN_MEMORY, "checkpoints.checkpoint", "checkpoint_writes.value"}
 THREADS = ("checkpoints", "checkpoint_writes")
 
 
@@ -169,34 +181,27 @@ def test_a_sub_graph_goes_on_with_the_key_of_its_run(
     assert places_holding("Paris", db) == (set() if before else {"memory.text"})
 
 
-class ForgetsOn(Meanings):
-    """Makes vectors, and something is forgotten while it makes those of one text."""
-
-    def __init__(self, memory: Memory, text: str) -> None:
-        self._memory, self._text = memory, text
-
-    def embed_query(self, text: str) -> list[float]:
-        if text == self._text:
-            self._text = ""
-            forget(self._memory)
-        return super().embed_query(text)
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return [self.embed_query(text) for text in texts]
-
-
-@pytest.mark.parametrize("moment", ["Where do I live?", "Paris, still.", "Is from Paris"])
+@pytest.mark.parametrize("moment", ["the message", "the reply", "the facts"])
 @pytest.mark.parametrize("conversation", ["first", "new"])
 def test_nothing_that_is_written_after_a_forget_is_stored(
     chat: Chat, db: Database[Document], moment: str, conversation: str
 ) -> None:
-    """The three are the message, the reply, and a fact copied from the one that is forgotten."""
+    """The forget comes just before each of the three, and the turn began before it."""
     chat.say("I live in Paris.")
     assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
-    slow = Chat(Memory(db["memory"], ForgetsOn(chat.memory, moment)))
-    slow.use(lambda message, **_: [NewFact("Is from Paris")], ["Paris, still."])
 
-    if moment == "Is from Paris":
+    def extractor(message: str, **_: Any) -> list[NewFact]:
+        if moment == "the facts":
+            forget(chat.memory)
+        return [NewFact("Is from Paris")]
+
+    # A run first reads the user's key, then what they have forgotten, and then the thread.
+    thread_is_read = Before("find", 3, lambda: forget(chat.memory))
+    slow = Chat(slowed(db, thread_is_read) if moment == "the message" else chat.memory)
+    others = [Meanwhile(lambda: forget(chat.memory))] if moment == "the reply" else []
+    slow.use(extractor, ["Paris, still."], others=others)
+
+    if moment == "the facts":
         slow.say("Where do I live?", conversation=conversation)
     else:
         with pytest.raises(ForgottenError):
@@ -206,9 +211,9 @@ def test_nothing_that_is_written_after_a_forget_is_stored(
     assert chat.memory.current_facts("alice") == []
     events = chat.memory.events("alice", conversation)
     assert [(event.answered_by is None, event.extraction_failed) for event in events] == {
-        "Where do I live?": [],
-        "Paris, still.": [(True, False)],
-        "Is from Paris": [(False, True)],
+        "the message": [],
+        "the reply": [(True, False)],
+        "the facts": [(False, True)],
     }[moment]
 
 
@@ -233,11 +238,12 @@ def test_a_forget_between_recall_and_its_receipt_stops_the_turn_before_the_model
 ) -> None:
     chat.say("I live in Paris.")
 
-    class Slow(ForgetsOn):
-        def embed_documents(self, texts: list[str]) -> list[list[float]]:
-            return Meanings().embed_documents(texts)
+    class Slow(Meanings):
+        def embed_query(self, text: str) -> list[float]:
+            forget(chat.memory)
+            return super().embed_query(text)
 
-    slow = Chat(Memory(db["memory"], Slow(chat.memory, "Where do I live?")))
+    slow = Chat(Memory(db["memory"], Slow()))
     with pytest.raises(ForgottenError):
         slow.say("Where do I live?", conversation="second")
 
@@ -299,7 +305,8 @@ def test_forgetting_a_user_leaves_nothing_of_them_and_touches_no_one_else(
 
 def test_a_user_with_very_many_threads_can_be_forgotten(chat: Chat, db: Database[Document]) -> None:
     """Their ids do not fit in one answer of 16 MB, which is all that `distinct` can give."""
-    key = chat.memory.thread_key("alice")
+    turn_of(chat.memory)
+    [key] = db["memory"].distinct("key")
     config = chat.memory.config("alice", "c" * 5000)
     thread = config["configurable"]["thread_id"].removesuffix('"]')
     db["checkpoints"].insert_many(
@@ -331,12 +338,12 @@ def test_a_turn_that_runs_when_its_user_is_forgotten_stores_nothing_more(
     chat: Chat, db: Database[Document]
 ) -> None:
     chat.say("I live in Paris.")
-    key = chat.memory.thread_key("alice")
+    turn = turn_of(chat.memory)
     refused = []
 
     def goes_on() -> None:
         with pytest.raises(ForgottenError):
-            chat.memory.remember("alice", "first", HumanMessage("LATE"), key=key)
+            turn.remember(HumanMessage("LATE"))
         refused.append(True)
 
     slowed(db, Before("delete", 1, goes_on)).forget_user("alice")
@@ -363,7 +370,7 @@ def test_a_long_history_is_deleted_in_parts_that_stay_deleted(
     chat: Chat, db: Database[Document]
 ) -> None:
     """One transaction for all of it would take longer than MongoDB allows, each time again."""
-    chat.memory.thread_key("alice")
+    turn_of(chat.memory)
     db["memory"].insert_many([{"kind": "event", "user": "alice"} for _ in range(3500)])
 
     dies(db, lambda memory: memory.forget_user("alice"), "delete", nth=2)
@@ -371,6 +378,26 @@ def test_a_long_history_is_deleted_in_parts_that_stay_deleted(
     assert 0 < db["memory"].count_documents({"user": "alice"}) < 3500
     chat.memory.forget_user("alice")
     assert db["memory"].count_documents({}) == 0
+
+
+def test_forgetting_one_fact_meanwhile_does_not_stop_the_deletion_of_the_user(
+    chat: Chat, db: Database[Document], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat.say("I live in Paris.")
+    chat.say("I have a cat.")
+    monkeypatch.setattr("agent_with_memory.thread_keys.BATCH", 1)
+    forgotten = []
+
+    def act() -> None:
+        assert 0 < len(said(chat)) < 4, "it should be between two batches"
+        forget(chat.memory, "Has a cat")
+        forgotten.append(True)
+
+    slowed(db, Before("delete", 2, act)).forget_user("alice")
+
+    assert forgotten
+    assert db["memory"].count_documents({}) == 0
+    assert [db[name].count_documents({}) for name in THREADS] == [0, 0]
 
 
 # What the preview shows, and what a forget does with it
@@ -485,19 +512,6 @@ def test_a_preview_takes_as_many_queries_for_a_long_history_as_for_a_short_one(
     assert sent[0] == sent[1]
 
 
-def test_a_receipt_that_names_a_forgotten_message_can_be_read_back(chat: Chat) -> None:
-    chat.use(mode="log")
-    chat.say("I live in Paris.")
-    asked = HumanMessage("Hello")
-    chat.say(asked, conversation="second")
-    before = chat.memory.recalled("alice", str(asked.id))
-    preview = chat.memory.preview("alice", the_fact(chat.memory).id)
-    chat.memory.forget("alice", preview, keep="all")
-
-    assert sorted(memory.text for memory in before) == ["I live in Paris.", "ok"]
-    assert [memory.text for memory in chat.memory.recalled("alice", str(asked.id))] == ["ok"]
-
-
 def test_forgetting_an_old_fact_leaves_the_one_that_replaced_it(chat: Chat) -> None:
     chat.say("I live in Paris.")
     paris = the_fact(chat.memory)
@@ -526,31 +540,35 @@ def test_the_preview_lists_every_reply_that_may_repeat_it_and_why(chat: Chat) ->
     chat.use(replies=[f"Reply {n}" for n in range(1, 9)])
     chat.say("Hello")
     chat.say("I live in Paris.")
-    chat.use(replies=["Reply 3", "Reply 4", "Reply 5"], mode="none")
+    paris = the_fact(chat.memory)
+    chat.say("Where should I eat?", conversation="told")
+    chat.say("I live in Rome.", conversation="moved")
     chat.say("Where do I live?")
     chat.say("Is it far?", conversation="never told")
-    chat.use(replies=["Reply 5"])
-    chat.say("Where should I eat?", conversation="told")
-    chat.use(replies=["Reply 6"], mode="none")
     chat.say("Why there?", conversation="told")
 
-    preview = chat.memory.preview("alice", the_fact(chat.memory).id)
+    preview = chat.memory.preview("alice", paris.id)
 
     assert [
         (one.reply.conversation, one.asked[0].text, one.reply.text, one.why)
         for one in preview.replies
     ] == [
         ("first", "I live in Paris.", "Reply 2", "answers"),
-        ("told", "Where should I eat?", "Reply 5", "sent"),
-        ("first", "Where do I live?", "Reply 3", "later"),
-        ("told", "Why there?", "Reply 6", "later"),
+        ("told", "Where should I eat?", "Reply 3", "sent"),
+        ("moved", "I live in Rome.", "Reply 4", "sent"),
+        ("first", "Where do I live?", "Reply 5", "later"),
+        ("told", "Why there?", "Reply 7", "later"),
     ]
 
 
 def test_a_reply_between_two_messages_that_go_is_listed_too(chat: Chat) -> None:
-    chat.use(replies=["Reply 1", "Reply 2", "Reply 3"], mode="none")
-    for text in ("I live in Paris.", "Is it far?", "I live in Rome."):
-        chat.say(text)
+    chat.use(lambda message, **_: [], ["Reply 1", "Reply 2"])
+    chat.say("I live in Paris.")
+    chat.say("Is it far?")  # Without the fact, which is found only later.
+    [home, *_] = chat.memory.events("alice", "first")
+    extract(chat, home.id, NewFact("Lives in Paris"))
+    chat.use(replies=["Reply 3"])
+    chat.say("I live in Rome.")
 
     preview = chat.memory.preview("alice", the_fact(chat.memory, "Lives in Rome").id)
 
@@ -566,7 +584,7 @@ def test_a_reply_is_listed_also_if_the_clock_of_its_server_was_behind(
 ) -> None:
     home = HumanMessage("I live in Paris.")
     chat.fail(home)  # So no other reply is found first.
-    chat.memory.set_facts("alice", str(home.id), [NewFact("Lives in Paris")])
+    extract(chat, str(home.id), NewFact("Lives in Paris"))
     chat.use(replies=["Try the bistro."])
     chat.say("Where should I eat?", conversation="second")
     [_, reply] = chat.memory.events("alice", "second")
@@ -576,32 +594,6 @@ def test_a_reply_is_listed_also_if_the_clock_of_its_server_was_behind(
     preview = chat.memory.preview("alice", the_fact(chat.memory).id)
 
     assert [(one.reply.text, one.why) for one in preview.replies] == [("Try the bistro.", "sent")]
-
-
-def test_in_log_mode_a_reply_that_was_sent_on_as_a_memory_is_followed(
-    chat: Chat, db: Database[Document]
-) -> None:
-    chat.use(replies=["Paris is nice."], mode="log")
-    chat.say("I live in Paris.")
-    chat.use(replies=["You live in Paris."], mode="log")
-    chat.say("Where do I live?", conversation="second")
-    chat.use(mode="none")
-    chat.say("One")
-    chat.say("Two", conversation="unrelated")
-    chat.use(replies=["So, Paris."], mode="log")
-    chat.say("Any ideas?", conversation="third")  # Search finds nothing for these words.
-    recalled = chat.model.last_request
-    assert "You live in Paris." in recalled and "I live in Paris." not in recalled
-
-    preview = chat.memory.preview("alice", the_fact(chat.memory).id)
-    forget(chat.memory)
-
-    assert [one.reply.text for one in preview.replies if one.why == "sent"] == [
-        "You live in Paris.",
-        "So, Paris.",
-    ]
-    assert places_holding("Paris", db) == set()
-    assert said(chat, "unrelated") == ["Two", "ok"]
 
 
 def test_replies_stay_if_they_are_named_and_all_others_go(chat: Chat) -> None:
@@ -625,7 +617,7 @@ def test_replies_stay_if_they_are_named_and_all_others_go(chat: Chat) -> None:
     asked, reply, again = chat.memory.events("alice", "weather")
     assert (reply, asked.answered_by) == (sunny, sunny.id)
     assert again.answered_by == later.id, "it was answered, so nobody should send it again"
-    assert asked.receipt and [seen.id for seen in asked.receipt.memories] == [preview.fact.id]
+    assert asked.receipt and [seen.id for seen in asked.receipt.facts] == [preview.fact.id]
     chat.use()
     chat.say("Bye", conversation="weather")
     assert request(chat) == ["Is it raining?", "Sunny.", "Bye"]
@@ -677,7 +669,7 @@ def test_if_more_would_go_than_shown_nothing_does_and_the_error_has_a_new_previe
         found = [NewFact("Lives in Rome"), NewFact("Likes Rome")]
     else:
         found = [NewFact("Lives in Rome", replaces=(cat.id,))]
-    chat.memory.set_facts("alice", "rome", found)
+    extract(chat, "rome", *found)
     before = [chat.memory.current_facts("alice"), chat.memory.events("alice", "first")]
 
     with pytest.raises(PreviewChangedError, match="nothing was deleted") as refused:
@@ -765,7 +757,7 @@ def test_a_forgotten_message_that_is_sent_again_is_refused(
         chat.say(home)
     else:
         chat.fail(home)
-        chat.memory.set_facts("alice", str(home.id), [NewFact("Lives in Paris")])
+        extract(chat, str(home.id), NewFact("Lives in Paris"))
     forget(chat.memory)
     chat.use()
 
@@ -776,7 +768,7 @@ def test_a_forgotten_message_that_is_sent_again_is_refused(
     assert chat.model.requests == []
     assert places_holding("Paris", db) == set()
     with pytest.raises(ValueError, match="already taken"):
-        chat.memory.remember("alice", "first", home)
+        turn_of(chat.memory).remember(home)
     chat.say("Bye")
     assert request(chat) == ["Hello", "ok", "Bye"]
 
@@ -885,7 +877,7 @@ def test_a_forget_that_is_killed_did_all_or_nothing_and_the_next_call_works(
 
     left = places_holding("Paris", db)
     if done:
-        assert "memory.text" not in left and left, "the threads are what it had still to delete"
+        assert left and left.isdisjoint(IN_MEMORY), "the threads are what it had still to delete"
     else:
         assert list(db["memory"].find({}, {"writes": 0})) == before and left >= EVERYWHERE
     if then == "a turn":
@@ -898,7 +890,7 @@ def test_a_forget_that_is_killed_did_all_or_nothing_and_the_next_call_works(
 
 
 @pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
-@pytest.mark.parametrize("then", ["the user comes back", "again"])
+@pytest.mark.parametrize("then", ["the user comes back", "again", "an extraction"])
 @pytest.mark.parametrize(
     ("command", "nth"),
     [("aggregate", 1), ("delete", 3)],
@@ -908,17 +900,22 @@ def test_if_forgetting_a_user_is_killed_a_later_call_deletes_the_rest(
     chat: Chat, db: Database[Document], command: str, nth: int, then: str
 ) -> None:
     chat.say("I live in Paris.")
+    home = chat.memory.events("alice", "first")[0].id
 
     dies(db, lambda memory: memory.forget_user("alice"), command, nth)
 
-    assert ("memory.text" in places_holding("Paris", db)) == (command == "aggregate")
+    left = places_holding("Paris", db) & IN_MEMORY
+    assert left == (IN_MEMORY if command == "aggregate" else set())
     assert places_holding("Paris", db)
     assert db["memory"].distinct("_id", {"leaving": True}) == [{"user": "alice"}], "to find it by"
     if then == "the user comes back":
-        dies(db, lambda memory: memory.thread_key("alice"), "aggregate")  # Killed too.
+        dies(db, turn_of, "aggregate")  # Killed too.
         chat.say("Hello")
         assert request(chat) == ["Hello"]
         assert db["memory"].count_documents({"leaving": True}) == 0
+    elif then == "an extraction":
+        with pytest.raises(ValueError, match="no message"):
+            extract(chat, home)
     else:
         chat.memory.forget_user("alice")
         assert db["memory"].count_documents({}) == 0
@@ -948,7 +945,7 @@ def test_a_call_that_waits_for_a_dead_process_ends_with_a_plain_error(
 ) -> None:
     chat.say("I live in Paris.")
     preview = chat.memory.preview("alice", the_fact(chat.memory).id)
-    monkeypatch.setattr("agent_with_memory.saver.PATIENCE", 0.5)
+    monkeypatch.setattr("agent_with_memory.time_limits.PATIENCE", 0.5)
     began = time.monotonic()
 
     with db.client.start_session() as session, session.start_transaction():
@@ -970,7 +967,7 @@ def test_a_forget_that_takes_too_long_says_what_is_true(
 ) -> None:
     chat.say("I live in Paris.")
     preview = chat.memory.preview("alice", the_fact(chat.memory).id)
-    monkeypatch.setattr("agent_with_memory.forgetting.LONGEST_FORGET", 1e-6)
+    monkeypatch.setattr("agent_with_memory.time_limits.LONGEST_FORGET", 1e-6)
 
     with pytest.raises(TimeoutError, match=r"all of it or nothing.* keep"):
         chat.memory.forget("alice", preview, keep="all")
@@ -992,7 +989,7 @@ def test_a_forget_that_cannot_delete_the_old_threads_has_happened_all_the_same(
     [warning] = caplog.records
     assert "next turn" in warning.message
     left = places_holding("Paris", db)
-    assert left and "memory.text" not in left
+    assert left and left.isdisjoint(IN_MEMORY)
     chat.say("Hello")
     assert places_holding("Paris", db) == set()
 
@@ -1048,7 +1045,7 @@ def test_a_forget_cannot_come_between_the_check_and_the_commit_of_a_reply(
 
     def act() -> None:
         with monkeypatch.context() as patch, ThreadPoolExecutor() as another:
-            patch.setattr("agent_with_memory.saver.PATIENCE", 0.3)
+            patch.setattr("agent_with_memory.time_limits.PATIENCE", 0.3)
             refused.append(another.submit(forget, chat.memory).exception())
 
     # The first two transactions stored the message and its receipt.
@@ -1111,7 +1108,7 @@ def test_two_forgets_and_two_finishers_at_once_do_not_get_in_each_others_way(
         with ThreadPoolExecutor() as pool:
             forgets = [pool.submit(chat.memory.forget, "alice", p, ()) for p in previews]
             # This clears what a forget has left, if it comes in between.
-            finishers = [pool.submit(chat.memory.thread_key, "alice") for _ in range(2)]
+            finishers = [pool.submit(turn_of, chat.memory) for _ in range(2)]
             assert all(forget.result() for forget in forgets)
             assert all(finisher.result() for finisher in finishers)
 

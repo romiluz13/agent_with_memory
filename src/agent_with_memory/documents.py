@@ -4,14 +4,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from agent_with_memory.search import Searched
+type Document = dict[str, Any]
 
-Mode = Literal["none", "log", "facts"]
+# Which searches answered. "unused" means that there was nothing to search for.
+Searched = Literal["hybrid", "text", "vector", "unavailable", "unused"]
 
 
 @dataclass(frozen=True)
 class Seen:
-    """A memory that was sent with a message, and why: its place among the newest or the found."""
+    """A fact that was sent with a message, and why: its place among the newest or the found."""
 
     id: str
     newest: int | None
@@ -25,9 +26,8 @@ class Receipt:
     `search` tells "nothing matched" from "search was not available".
     """
 
-    mode: Mode
     search: Searched
-    memories: tuple[Seen, ...]
+    facts: tuple[Seen, ...]
 
 
 @dataclass(frozen=True)
@@ -83,22 +83,11 @@ class NewFact:
             raise ValueError(f"`replaces` must be a tuple of fact ids, not {self.replaces!r}.")
 
 
-def closed_by(facts: list[str]) -> dict[str, Any]:
-    """Matches a fact that is not current because one of these facts was the last to replace it."""
-    last = {"$in": [{"$last": "$changes.replaced_by"}, {"$literal": facts}]}
-    # The first condition alone would also match an earlier change. It is here for its index.
-    return {"changes.replaced_by": {"$in": facts}, "current": False, "$expr": last}
-
-
-def to_memory(document: dict[str, Any]) -> Fact | Event:
-    return to_fact(document) if document["kind"] == "fact" else to_event(document)
-
-
-def to_event(document: dict[str, Any]) -> Event:
+def to_event(document: Document) -> Event:
     receipt = document.get("receipt")
     if receipt:
-        memories = tuple(Seen(**seen) for seen in receipt["memories"])
-        receipt = Receipt(receipt["mode"], receipt["search"], memories)
+        facts = tuple(Seen(**seen) for seen in receipt["facts"])
+        receipt = Receipt(receipt["search"], facts)
     return Event(
         id=document["_id"],
         conversation=document["conversation"],
@@ -111,10 +100,10 @@ def to_event(document: dict[str, Any]) -> Event:
     )
 
 
-def to_fact(document: dict[str, Any]) -> Fact:
+def to_fact(document: Document) -> Fact:
     return Fact(
         id=document["_id"],
-        text=document["text"],
+        text=document["statement"],
         source=document["source"],
         time=document["time"],
         current=document["current"],

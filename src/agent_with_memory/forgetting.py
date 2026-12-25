@@ -4,26 +4,18 @@ import logging
 from collections.abc import Collection as Ids
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Literal
 
 from pymongo import ASCENDING
 from pymongo.collection import Collection
 from pymongo.errors import PyMongoError
 
-from agent_with_memory.documents import Event, Fact, closed_by, to_event, to_fact
-from agent_with_memory.saver import ThreadKeys, patience, within
-
-type Document = dict[str, Any]
+from agent_with_memory.documents import Document, Event, Fact, to_event, to_fact
+from agent_with_memory.queries import closed_by
+from agent_with_memory.thread_keys import ThreadKeys
+from agent_with_memory.time_limits import longest_forget, patience
 
 logger = logging.getLogger(__name__)
-
-# How long a forget may take, in seconds. A long history takes longer than the write of a turn, and
-# MongoDB ends every transaction after 60.
-LONGEST_FORGET = 50
-ADVICE = (
-    "It deletes all of it or nothing, so look whether it is still there, and try again. If the "
-    'history is too long for that, keep more of the replies: with "all" it is fastest.'
-)
 
 
 @dataclass(frozen=True)
@@ -31,7 +23,7 @@ class MayRepeat:
     """A reply that may repeat what is deleted, and why. The likeliest reason comes first.
 
     "answers": it answered a message that goes. "sent": the message it answered was sent one of the
-    deleted as a memory. "later": something before it in its conversation is one of the other two.
+    deleted facts. "later": something before it in its conversation is one of the other two.
     """
 
     reply: Event
@@ -100,53 +92,43 @@ class Forgetting:
             replaced=_facts(chain[1:]),
             messages=tuple(map(to_event, messages)),
             others=_facts(others),
-            replies=self._may_repeat(user, _ids(messages), gone),
+            replies=self._may_repeat(user, {*_ids(messages)}, {*gone}),
             current_again=_facts(self._find({**stay, **closed_by(gone)})),
-            same_text=_facts(self._find({**stay, "current": True, "text": fact["text"]})),
+            same_text=_facts(self._find({**stay, "current": True, "statement": fact["statement"]})),
             waiting=(),
         )
 
-    def _may_repeat(self, user: str, messages: list[str], gone: list[str]) -> tuple[MayRepeat, ...]:
+    def _may_repeat(self, user: str, messages: set[str], facts: set[str]) -> tuple[MayRepeat, ...]:
         """Every reply that had one of these in its request, or a reply that had.
 
-        A conversation knows it from the moment that one was said there, or was sent there as a
-        memory. In log mode replies are memories too, so each one found is looked for in turn.
+        A conversation knows it from the moment that a message said it there, or a fact was sent.
         """
         # All events at once, because one query for each conversation is too slow for thousands.
         found = self._find({"kind": "event", "user": user})
         events = {event["_id"]: event for event in found}
-        told = {*messages}  # Messages of the user whose request held one of these.
-        may_say = {*messages, *gone}  # What says it, or may.
-        size = 0
-        while size < len(told) + len(may_say):  # Again, because the clocks of two servers differ.
-            size = len(told) + len(may_say)
-            holding: set[str] = set()  # The conversations that have held it so far.
-            for id, event in events.items():
-                if event["role"] == "user":
-                    memories = event["receipt"]["memories"] if "receipt" in event else []
-                    holds = id in told or not may_say.isdisjoint(seen["id"] for seen in memories)
-                    into = told
-                else:
-                    asked = event["answers"]
-                    holds = event["conversation"] in holding or not told.isdisjoint(asked)
-                    into = may_say
-                if holds:
-                    into.add(id)
-                    holding.add(event["conversation"])
+        # The user's messages whose request held one of these.
+        told = {id for id, event in events.items() if id in messages or _was_sent(event, facts)}
+        holding: set[str] = set()  # The conversations that have held one so far.
+        replies = []
+        for id, event in events.items():
+            # Not by time alone, because the clocks of two servers differ.
+            if id in told or not told.isdisjoint(event.get("answers", ())):
+                holding.add(event["conversation"])
+            if event["role"] == "assistant" and event["conversation"] in holding:
+                replies.append(event)
 
         def why(reply: Document) -> Literal["answers", "sent", "later"]:
-            if not set(messages).isdisjoint(reply["answers"]):
+            if not messages.isdisjoint(reply["answers"]):
                 return "answers"
             return "later" if told.isdisjoint(reply["answers"]) else "sent"
 
         listed = [
             MayRepeat(
-                reply=to_event(event),
-                asked=tuple(to_event(events[id]) for id in event["answers"] if id in events),
-                why=why(event),
+                reply=to_event(reply),
+                asked=tuple(to_event(events[id]) for id in reply["answers"] if id in events),
+                why=why(reply),
             )
-            for id, event in events.items()
-            if event["role"] == "assistant" and id in may_say
+            for reply in replies
         ]
         order = ("answers", "sent", "later")
         return tuple(sorted(listed, key=lambda one: (order.index(one.why), one.reply.time)))
@@ -157,7 +139,7 @@ class Forgetting:
             raise ValueError('`keep` must be "all", or ids of replies that the preview shows.')
         with patience():
             self._keys.hold(user)  # If a dead process does, this fails as soon as a turn would.
-        with within(LONGEST_FORGET, ADVICE):
+        with longest_forget():
             forgotten = self._keys.transaction(lambda: self._forget(user, preview, keep))
         try:
             self._keys.clear(user)
@@ -203,6 +185,12 @@ class Forgetting:
     def _find(self, where: Document) -> list[Document]:
         """The documents, the one that was said first first."""
         return list(self._collection.find(where, {"embedding": 0}).sort("time", ASCENDING))
+
+
+def _was_sent(message: Document, facts: set[str]) -> bool:
+    """Whether one of these facts was sent with the message."""
+    sent = message["receipt"]["facts"] if "receipt" in message else []
+    return not facts.isdisjoint(seen["id"] for seen in sent)
 
 
 def _facts_that_go(preview: Preview) -> set[str]:

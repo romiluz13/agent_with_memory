@@ -40,7 +40,7 @@ agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config(
 
 The second request carries the fact and the time it was said. `current_facts` holds all of the user's current facts, so the extractor can replace an older one too.
 
-A call may hold several user messages. Each is stored and gives its own facts. Recall searches for all of them together, and the last one carries the memories, because the reply follows it.
+A call may hold several user messages. Each is stored and gives its own facts. Recall searches for all of them together, and the last one carries the facts, because the reply follows it.
 
 Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it. If a tool calls another agent, give that one a config from `memory.config` too, not the tool's own.
 
@@ -48,7 +48,7 @@ Put `MemoryMiddleware` first in the middleware list. Otherwise a message that an
 
 `ainvoke` and `astream` work too, and do not block the event loop.
 
-## Find old memories
+## Find old facts
 
 Each request gets the 10 facts that became current last, and up to 10 more that search finds for the message. Search needs indexes, which you create once:
 
@@ -66,23 +66,23 @@ The second argument of `Memory` decides how search works:
 | `Memory(collection, "voyage-4")` | also the same meaning. MongoDB makes the vectors. | Atlas. On your own MongoDB this is a [preview](https://www.mongodb.com/docs/search/self-managed/current/installation/docker/). It needs a Voyage AI key and the image `mongodb/mongodb-atlas-local:preview`, which this repository does not use. |
 | `Memory(collection, embeddings)` | also the same meaning. Your LangChain embeddings object makes the vectors. | whatever that object needs |
 
+Only facts are searched. The words of a message are in no search index, and no vector is stored for it. So search by meaning makes one vector for each fact, and one for each turn, to search with. It also means that what your extractor misses is not known in other conversations.
+
 Words are the default because they need no key. For "What can I cook tonight?" to find "Allergic to shellfish", you need one of the other two. The second has not been run yet: without a key we could only check the index and the query that are sent.
 
-An embeddings object gives a vector only to what is stored from then on. Older memories are still found by their words. If you change the model later, start a new collection.
+An embeddings object gives a vector only to facts that are stored from then on. Older ones are still found by their words. If you change the model later, start a new collection.
 
 Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It creates two search indexes at most, and a free Atlas cluster allows three.
 
 ## See what was recalled
 
-Each user message keeps a receipt of the memories that were sent with it, stored before the model is called:
+Each user message keeps a receipt of the facts that were sent with it, stored before the model is called:
 
 ```python
 asked, reply = memory.events("alice", "second")
-asked.receipt.memories  # the id of each, and its place among the newest and in the search results
+asked.receipt.facts  # the id of each, and its place among the newest and in the search results
 asked.receipt.search  # "text" here: which search answered, or "unavailable"
 ```
-
-`MemoryMiddleware(memory, extractor, mode="log")` sends messages from the user's other conversations instead of facts: the 5 newest, and up to 5 more that search finds. A message without text is left out, and one of more than 2,000 characters is shortened and says so. `mode="none"` sends nothing. Messages and facts are stored in every mode, so you can compare them.
 
 ## When a fact changes
 
@@ -143,7 +143,7 @@ What it costs:
 
 What it cannot reach:
 
-- Other messages that say the same. If Alice said it twice and only one of the messages gave the fact, the other one stays, and `mode="log"` may send it again. `asked` shows it if its reply is on the list. For now, only `forget_user` deletes a message that gave no fact.
+- Other messages that say the same. If Alice said it twice and only one of the messages gave the fact, the other one stays, and goes to the model again in its own conversation if its reply stays too. `asked` shows it if its reply is on the list. For now, only `forget_user` deletes a message that gave no fact.
 - One checkpoint, if the process of a running turn is killed right after it was written. No one reads it, and the user's next forget deletes it.
 - The database's log, its backups, and the files of a search index until MongoDB cleans them up.
 - What has already left: at the model's provider, in your traces and logs, and in the browser.
@@ -163,7 +163,7 @@ except Exception:  # The model timed out, a tool crashed, ...
     agent.invoke({"messages": [question]}, memory.config("alice", "fourth"))
 ```
 
-The message is stored once, and memories are recalled again for the new attempt. Whatever is left of the failed attempt, such as a tool call without a result, is not sent to the model. The message object got its id in the first call. If you build it again, give it the same id and the same text. If the error came before the message could be stored, only sending it again keeps it. An id that already belongs to something else is refused with a `ValueError`.
+The message is stored once, and facts are recalled again for the new attempt. Whatever is left of the failed attempt, such as a tool call without a result, is not sent to the model. The message object got its id in the first call. If you build it again, give it the same id and the same text. If the error came before the message could be stored, only sending it again keeps it. An id that already belongs to something else is refused with a `ValueError`.
 
 Two limits:
 

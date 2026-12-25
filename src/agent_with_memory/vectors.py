@@ -1,38 +1,37 @@
 """Where the vectors for search by meaning come from: MongoDB, or an embeddings object of yours.
 
 Both classes answer the same three questions: how the index describes its vectors, what to add to a
-document before it is stored, and what a query looks for.
+fact before it is stored, and what a query looks for.
 """
 
 import logging
-from typing import Any
 
 from bson.binary import Binary, BinaryVectorDtype
 from langchain_core.embeddings import Embeddings
 
-logger = logging.getLogger(__name__)
+from agent_with_memory.documents import Document
 
-type Document = dict[str, Any]
+logger = logging.getLogger(__name__)
 
 
 class MadeByMongoDB:
-    """Automated Embedding: MongoDB makes the vectors, both of the stored texts and of the query."""
+    """Automated Embedding: MongoDB makes the vectors, both of the stored facts and of the query."""
 
     def __init__(self, model: str) -> None:
         self._model = model
 
     def index_field(self) -> Document:
-        return {"type": "autoEmbed", "modality": "text", "path": "text", "model": self._model}
+        return {"type": "autoEmbed", "modality": "text", "path": "statement", "model": self._model}
 
-    def add_to(self, documents: list[Document]) -> None:
+    def add_to(self, facts: list[Document]) -> None:
         pass
 
     def query(self, text: str) -> Document:
-        return {"path": "text", "query": {"text": text}}
+        return {"path": "statement", "query": {"text": text}}
 
 
 class MadeHere:
-    """A LangChain embeddings object makes the vectors, and they are stored with the texts."""
+    """A LangChain embeddings object makes the vectors, and they are stored with the facts."""
 
     def __init__(self, embeddings: Embeddings) -> None:
         self._embeddings = embeddings
@@ -46,17 +45,16 @@ class MadeHere:
             "similarity": "cosine",
         }
 
-    def add_to(self, documents: list[Document]) -> None:
-        with_text = [document for document in documents if document["text"].strip()]
-        if not with_text:
+    def add_to(self, facts: list[Document]) -> None:
+        if not facts:
             return
         try:
-            vectors = self._embeddings.embed_documents([document["text"] for document in with_text])
+            vectors = self._embeddings.embed_documents([fact["statement"] for fact in facts])
         except Exception:
             logger.exception("No embeddings, so only text search will find what is stored now")
             return
-        for document, vector in zip(with_text, vectors, strict=True):
-            document["embedding"] = _binary(vector)
+        for fact, vector in zip(facts, vectors, strict=True):
+            fact["embedding"] = _binary(vector)
 
     def query(self, text: str) -> Document | None:
         try:
