@@ -26,7 +26,7 @@ PICTURE = {"type": "image", "url": "https://example.com/cat.png"}
 
 @pytest.fixture
 def chat_with_vectors(chat: Chat, db: Database[Document]) -> Chat:
-    return Chat(Memory(db["memory"], Meanings()), chat.saver)
+    return Chat(Memory(db["memory"], Meanings()))
 
 
 @pytest.fixture
@@ -39,7 +39,7 @@ def new_collection(db: Database[Document]) -> Iterator[Collection[Document]]:
 
 @pytest.fixture
 def chat_without_indexes(chat: Chat, db: Database[Document]) -> Chat:
-    return Chat(Memory(db["never_indexed"]), chat.saver)
+    return Chat(Memory(db["never_indexed"]))
 
 
 def add_facts(
@@ -303,10 +303,11 @@ def test_the_receipt_is_stored_before_the_model_is_called(
 def test_recall_is_only_for_a_message_of_its_user(chat: Chat) -> None:
     chat.say("I live in Paris.")
     said, _ = chat.memory.events("alice", "first")
+    key = chat.memory.thread_key("bob")
 
     for mode in get_args(Mode):
         with pytest.raises(ValueError, match="no message"):
-            chat.memory.recall("bob", [said.id], mode)
+            chat.memory.recall("bob", [said.id], mode, key)
 
     assert chat.memory.events("alice", "first")[0] == said
 
@@ -384,7 +385,7 @@ def test_a_refused_vector_index_leaves_search_by_words(
     chat: Chat, new_collection: Collection[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
     memory = Memory(new_collection, "voyage-4")
-    chat = Chat(memory, chat.saver)
+    chat = Chat(memory)
     add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
     assert "Allergic to shellfish" not in chat.recalled("Shellfish")
     assert receipt(chat).search == "unavailable"
@@ -398,7 +399,7 @@ def test_a_refused_vector_index_leaves_search_by_words(
     assert receipt(chat).search == "text"
     assert len(caplog.records) == 1, "the warning is given once"
     caplog.clear()
-    Chat(Memory(new_collection, "voyage-4"), chat.saver).recalled("Shellfish")
+    Chat(Memory(new_collection, "voyage-4")).recalled("Shellfish")
     [warning] = caplog.records
     assert "by meaning" in warning.message and "memory_vector" in warning.message
     assert "by words" not in warning.message
@@ -407,14 +408,14 @@ def test_a_refused_vector_index_leaves_search_by_words(
 def test_without_the_text_index_search_by_meaning_remains(
     chat: Chat, new_collection: Collection[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
-    chat = Chat(Memory(new_collection, Meanings()), chat.saver)
+    chat = Chat(Memory(new_collection, Meanings()))
     add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
     caplog.clear()
     Memory(new_collection, Meanings()).create_indexes()
     new_collection.drop_search_index("memory_text")
     wait_until(lambda: len(list(new_collection.list_search_indexes())) == 1)
 
-    chat = Chat(Memory(new_collection, Meanings()), chat.saver)
+    chat = Chat(Memory(new_collection, Meanings()))
 
     assert "Allergic to shellfish" in chat.recalled("Dinner")
     assert receipt(chat).search == "vector"
@@ -444,7 +445,7 @@ def test_a_mongodb_that_refuses_to_list_search_indexes_does_not_end_the_turn(
     with MongoClient[Document](MONGODB_URI, server_api=api) as client:
         with pytest.raises(OperationFailure, match="listSearchIndexes"):
             list(client[db.name]["memory"].list_search_indexes())
-        chat = Chat(Memory(client[db.name]["memory"]), chat.saver)
+        chat = Chat(Memory(client[db.name]["memory"]))
         add_facts(chat, "Allergic to shellfish")
 
         assert chat.recalled("Shellfish") == ["Allergic to shellfish"]
@@ -490,7 +491,7 @@ class Down(Meanings):
 def test_when_embeddings_fail_nothing_is_lost_and_text_search_still_recalls(
     chat: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
-    chat = Chat(Memory(db["memory"], Down()), chat.saver)
+    chat = Chat(Memory(db["memory"], Down()))
     add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
     wait_for_search(db)
 
@@ -512,7 +513,7 @@ def test_when_vector_search_fails_text_search_still_recalls(
 ) -> None:
     add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
     wait_for_search(db)
-    chat = Chat(Memory(db["memory"], TooShort()), chat.saver)
+    chat = Chat(Memory(db["memory"], TooShort()))
 
     assert "Allergic to shellfish" in chat.recalled("Shellfish")
     assert receipt(chat).search == "text"
@@ -548,7 +549,7 @@ def test_a_search_whose_index_is_not_ready_is_not_tried(chat: Chat, db: Database
     """MongoDB sometimes answers with an error while it builds an index, and then all would fail."""
     commands = Commands()
     with MongoClient[Document](MONGODB_URI, event_listeners=[commands]) as client:
-        chat = Chat(Memory(client[db.name]["never_indexed"], Meanings()), chat.saver)
+        chat = Chat(Memory(client[db.name]["never_indexed"], Meanings()))
         add_facts(chat, "Allergic to shellfish")
         assert chat.recalled("Shellfish") == ["Allergic to shellfish"]
 
@@ -565,7 +566,7 @@ def test_the_name_of_a_model_leaves_the_embedding_to_mongodb(
         with pytest.raises(OperationFailure, match="voyage-4 not registered"):
             Memory(client[db.name][new_collection.name], "voyage-4").create_indexes()
         # The vector index here is ready, but was not made for this, so MongoDB refuses the query.
-        chat = Chat(Memory(client[db.name]["memory"], "voyage-4"), chat.saver)
+        chat = Chat(Memory(client[db.name]["memory"], "voyage-4"))
         add_facts(chat, "Allergic to shellfish")
         assert chat.recalled("What about dinner?") == ["Allergic to shellfish"]
         assert receipt(chat).search == "text"

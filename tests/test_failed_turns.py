@@ -282,6 +282,7 @@ def test_after_a_turn_that_could_not_begin_the_conversation_goes_on_from_the_com
     breaks: Callable[[Chat, Database[Document]], Chat],
     before: str,
     then: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if before != "new":
         chat.use(replies=[LOOK_UP, "Rain."], tools=[weather])
@@ -296,8 +297,12 @@ def test_after_a_turn_that_could_not_begin_the_conversation_goes_on_from_the_com
     home = HumanMessage("I live in Paris.")
 
     broken = breaks(chat, db)
-    with pytest.raises((ServerSelectionTimeoutError, ConnectionError)):
-        broken.say(home)
+    chat.memory.thread_key("alice")  # Now, so that the saver has nothing to wait for either.
+    with monkeypatch.context() as patch:
+        if breaks is storage_is_down:
+            patch.setattr("agent_with_memory.saver.PATIENCE", 1e-6)
+        with pytest.raises((ServerSelectionTimeoutError, ConnectionError, TimeoutError)):
+            broken.say(home)
     assert broken.model.requests == []
     stored = ["I live in Paris."] if breaks is recall_is_down else []
     assert said(chat) == [*earlier, *stored], "a stored message stays stored"
@@ -680,32 +685,21 @@ def test_a_repeated_extraction_changes_nothing_it_finds_again(chat: Chat) -> Non
     assert chat.memory.fact_history("alice", rome[0].id) == history
 
 
-REFUSED = "\ud800"  # Not Unicode, so MongoDB refuses it as an id after the facts are stored.
-
-
-@pytest.mark.parametrize("text", ["Lives in Rome", "Is a Roman"])
-def test_a_retry_finishes_what_a_crash_after_storing_left_open(chat: Chat, text: str) -> None:
+def test_an_extraction_that_breaks_off_changes_nothing_and_can_be_tried_again(chat: Chat) -> None:
     chat.say("I live in Paris.")
-    [paris] = chat.memory.current_facts("alice")
-    chat.use(lambda message, **context: [NewFact("Lives in Rome", replaces=(paris.id, REFUSED))])
+    before = chat.memory.current_facts("alice")
+    refused = "\ud800"  # Not Unicode, so MongoDB refuses it as an id after the fact is stored.
+    chat.use(lambda message, **_: [NewFact("Lives in Rome", replaces=(before[0].id, refused))])
+
     chat.say("I live in Rome.")
-    assert current(chat) == ["Lives in Rome", "Lives in Paris"], "stored, and not closed"
+
+    assert chat.memory.current_facts("alice") == before
     failed = chat.memory.events("alice", "first")[2]
     assert failed.extraction_failed
-    offered: list[str] = []
-
-    def extractor(message: str, *, current_facts: Sequence[Fact], **_: Any) -> list[NewFact]:
-        offered.extend(fact.text for fact in current_facts)
-        return [NewFact(text, replaces=tuple(fact.id for fact in current_facts))]
-
-    retry(chat, failed, extractor)
-
-    assert offered == ["Lives in Paris"], "not what the first attempt stored"
+    retry(chat, failed)
     [rome] = chat.memory.current_facts("alice")
-    assert rome.text == text
-    assert [f.text for f in chat.memory.fact_history("alice", rome.id)] == [text, "Lives in Paris"]
-    [closed] = chat.memory.fact_history("alice", paris.id)
-    assert [change.replaced_by for change in closed.changes] == [rome.id]
+    history = chat.memory.fact_history("alice", rome.id)
+    assert [fact.text for fact in history] == ["Lives in Rome", "Lives in Paris"]
 
 
 def test_a_retry_takes_back_what_the_earlier_attempt_replaced(chat: Chat) -> None:

@@ -714,6 +714,8 @@ def test_a_malformed_fact_is_refused_and_later_turns_work(
     chat.say("I live in Paris.")
     [paris] = chat.memory.current_facts("alice")
     fields = {"text": "Lives in Rome", **malformed}
+    with pytest.raises(ValueError, match=r"needs a text|must be a tuple"):
+        NewFact(**fields)
     chat.use(lambda message, **context: [NewFact("Has a cat"), NewFact(**fields)])
 
     chat.say("I live in Rome.", conversation="second")

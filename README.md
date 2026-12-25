@@ -6,12 +6,11 @@ Memory for [LangChain](https://docs.langchain.com/oss/python/langchain/agents) a
 
 ## Use it in your agent
 
-Start MongoDB with `docker compose up -d --wait`, then add one middleware:
+Start MongoDB with `docker compose up -d --wait`, then add one middleware and the checkpointer that comes with it:
 
 ```python
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
-from langgraph.checkpoint.mongodb import MongoDBSaver
 from pymongo import MongoClient
 
 from agent_with_memory import Memory, MemoryMiddleware, NewFact
@@ -32,7 +31,7 @@ remembering = MemoryMiddleware(memory, extractor)
 agent = create_agent(
     model,  # any LangChain chat model
     middleware=[remembering],
-    checkpointer=MongoDBSaver(client, "my_app"),
+    checkpointer=memory.saver(),
 )
 
 agent.invoke({"messages": [HumanMessage("I live in Paris.")]}, memory.config("alice", "first"))
@@ -43,7 +42,7 @@ The second request carries the fact and the time it was said. `current_facts` ho
 
 A call may hold several user messages. Each is stored and gives its own facts. Recall searches for all of them together, and the last one carries the memories, because the reply follows it.
 
-Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it.
+Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it. If a tool calls another agent, give that one a config from `memory.config` too, not the tool's own.
 
 Put `MemoryMiddleware` first in the middleware list. Otherwise a message that another middleware adds can be taken for the user's.
 
@@ -104,6 +103,53 @@ paris.changes  # now also when it was restored
 
 The extractor only proposes. A fact is replaced only if it is the same user's, still current, said earlier than the new one, and not restored since. Otherwise both stay, so a wrong proposal cannot reach another user or undo something newer.
 
+## Forget
+
+Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see every reply that may repeat it, and choose which to keep. The database's log and backups keep older copies for a while.
+
+```python
+preview = memory.preview("alice", paris.id)  # changes nothing
+preview.messages  # what Alice said that goes with the fact
+for one in preview.replies:
+    print(one.why, "|", [message.text for message in one.asked], "|", one.reply.text)
+
+keep = [one.reply.id for one in preview.replies if one.why == "later"]  # or "all"
+forgotten = memory.forget("alice", preview, keep)
+forgotten.replies, forgotten.kept  # ids only, so you can log them
+```
+
+A reply is listed first if it answered one of these messages ("answers"), then if the fact was sent with its question ("sent"), then if one of the two came before it in its conversation ("later"). `asked` is empty if the question was forgotten earlier. A reply that you keep and that repeats the fact goes to the model again.
+
+With 20 facts or fewer, almost every reply was sent every fact, so the list holds nearly all of them. Offer "keep none" and "keep all" first, and the list to those who want to look. A question whose reply goes stays stored, but it is not sent to the model in its conversation any more. So with "keep none" the model loses most of the conversation.
+
+The preview also shows:
+
+- `replaced`: the older facts behind this one, and `others`: more facts from the same messages. They go too.
+- `current_again`: facts that one of `others` had replaced.
+- `same_text`: other current facts that say the same. They stay, so forget them as well if you want them gone.
+- `waiting`: conversations in which a turn waits for approval. That turn ends.
+
+`forget` deletes the facts, messages and replies all at once, or nothing. The checkpoints go right after. From that moment no one reads them, but if the process is killed in between, they stay in the database until the user's next call. A reply that came after the preview goes too, unless `keep` is `"all"`. If more facts or messages would go than you saw, nothing is deleted and a `PreviewChangedError` brings a new `preview`.
+
+`memory.forget_user("alice")` deletes everything stored about a user. If it raises or is killed, call it again. Until the last checkpoint is deleted, a document with `leaving: true` tells whose are left.
+
+What it costs:
+
+- Every thread of the user is made again from the messages that remain, so the tool calls of earlier turns are gone from the thread. A turn that waits for approval cannot go on, in any of the user's conversations.
+- A turn that runs meanwhile raises a `ForgottenError`, and its reply is not stored. Send the message again. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`.
+- What the user says during a forget waits for it, and then raises the same error. A call that waits for 5 seconds raises a `TimeoutError`. This can also happen for about a minute after a process was killed at the wrong moment.
+- A forget may take 50 seconds, and raises a `TimeoutError` after that. With a local MongoDB, one took 6 seconds for 30,000 turns.
+
+What it cannot reach:
+
+- Other messages that say the same. If Alice said it twice and only one of the messages gave the fact, the other one stays, and `mode="log"` may send it again. `asked` shows it if its reply is on the list. For now, only `forget_user` deletes a message that gave no fact.
+- One checkpoint, if the process of a running turn is killed right after it was written. No one reads it, and the user's next forget deletes it.
+- The database's log, its backups, and the files of a search index until MongoDB cleans them up.
+- What has already left: at the model's provider, in your traces and logs, and in the browser.
+- What the caller sends again. A deleted message is recognised by its id: alone it is refused, and in a longer history it is left out. Without its old id it is a new message. The tool calls and results in a history that you send are not recognised either.
+
+It works only with `memory.saver()`, and any other checkpointer is refused. So LangGraph's own server, which brings its own, is not supported. Threads that a plain `MongoDBSaver` stored are not read: those conversations go on from Memory's messages. The saver uses the collections `checkpoints` and `checkpoint_writes`, so have one Memory collection in a database. It needs transactions, which Atlas and the Docker image used here have, and a single MongoDB server without a replica set does not.
+
 ## When something fails
 
 If a reply fails, the user's message is kept. Send the same message again, or go on with another one:
@@ -133,7 +179,7 @@ for event in memory.events("alice", "fourth"):
 
 `extract` raises if it fails again. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
 
-A user's message without a reply has `event.answered_by` set to `None`. The LangGraph thread is only a cache of these events: if you delete it, or memory fails before a turn begins, the conversation goes on from the turns that have a reply, as plain text without tool calls. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
+A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, so do not send that message again as a failed one. The LangGraph thread is only a cache of these events: if you delete it, or memory fails before a turn begins, the conversation goes on from the turns that have a reply, as plain text without tool calls. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
 
 ## Develop
 

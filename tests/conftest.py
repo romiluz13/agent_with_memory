@@ -149,9 +149,9 @@ def memory(db: Database[Document]) -> Memory:
 class Chat:
     """An agent with memory, spoken to as a user in a conversation."""
 
-    def __init__(self, memory: Memory, saver: MongoDBSaver) -> None:
+    def __init__(self, memory: Memory, saver: MongoDBSaver | None = None) -> None:
         self.memory = memory
-        self.saver = saver
+        self.saver = saver or memory.saver()
         self.use()
 
     def use(
@@ -238,5 +238,5 @@ def wait_for_search(db: Database[Document]) -> None:
 
 
 @pytest.fixture
-def chat(memory: Memory, db: Database[Document]) -> Chat:
-    return Chat(memory, MongoDBSaver(db.client, db.name))
+def chat(memory: Memory) -> Chat:
+    return Chat(memory)

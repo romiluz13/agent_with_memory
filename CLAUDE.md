@@ -25,16 +25,21 @@ If port 27017 is taken, set `MONGODB_PORT` for Docker Compose and `MONGODB_URI` 
 
 ## Modules
 
-- `src/agent_with_memory/memory.py`: `Memory`, the only way to the collection. Every query names its user.
+- `src/agent_with_memory/memory.py`: `Memory`, the only way in for callers. Every query names its user. `ThreadKeys`, `Forgetting` and `Search` work on the same collection for it.
+- `src/agent_with_memory/documents.py`: what the collection holds, as dataclasses: `Event`, `Fact`, `NewFact`, `Receipt`.
+- `src/agent_with_memory/saver.py`: `ThreadKeys`, with the transactions and the clearing of old threads, and `ForgettingSaver`, the checkpointer that `memory.saver()` gives.
+- `src/agent_with_memory/forgetting.py`: `Forgetting`, used only by `Memory`. It finds what goes with a fact and deletes it.
 - `src/agent_with_memory/search.py`: `Search`, used only by `Memory`. It holds the search indexes and the hybrid query.
 - `src/agent_with_memory/vectors.py`: the two ways to get vectors, `MadeByMongoDB` and `MadeHere`. `Search` uses one of them, or none.
-- `src/agent_with_memory/middleware.py`: `MemoryMiddleware`, the only code that knows the shape of messages and requests. It stores each message, recalls memories before a turn and extracts facts after the reply. `extract` does the last step again for one message. `Extractor` is the callable it takes.
+- `src/agent_with_memory/middleware.py`: `MemoryMiddleware`, the only code that knows the shape of a turn and its requests. The saver only looks for the ids of messages. The middleware stores each message, recalls memories before a turn and extracts facts after the reply. `extract` does the last step again for one message. `Extractor` is the callable it takes.
 
-One collection holds two kinds of document. An event is one message as it was said, and its id is the LangChain message id. A user's event also holds the id of its reply and the receipt: what recall chose for it. A fact is one statement about a user, with the event it came from, whether it is current, and its changes: each time it was replaced or restored.
+One collection holds four kinds of document. An event is one message as it was said, and its id is the LangChain message id. A user's event also holds the id of its reply and the receipt: what recall chose for it. A fact is one statement about a user, with the event it came from, whether it is current, and its changes: each time it was replaced or restored. A marker, of the kind "forgotten", is what stays of a deleted event: its id and its user. A user document, of the kind "user", holds the user's thread key, `threads_left` while old threads are not deleted yet, and `leaving` if the whole user is being forgotten.
+
+The **thread key** is the key under which a user's LangGraph threads are stored. Every forget changes it. The decision is in `docs/adr/0001-a-saver-of-our-own.md`.
 
 ## Rules the tests hold
 
-- `memory.config(user, conversation)` makes the thread id, and the middleware reads the user and conversation back from it. A thread id of any other form is refused. The check catches mistakes; it does not prove who made the id. Never build one by hand.
+- `memory.config(user, conversation)` makes the thread id, and the saver reads the user and conversation back from it. A thread id of any other form is refused. The check catches mistakes; it does not prove who made the id. Never build one by hand.
 - `MemoryMiddleware` comes first in the middleware list. After another middleware that adds a message, it would take that message for the user's.
 - `before_agent` decides which messages are the user's, and their ids are kept for the turn. Never look for "the last HumanMessage" later, because other middleware may have added one.
 - Several user messages in one call are one turn. Each is stored and gives its own facts. The last one carries the memories and the receipt, because the reply follows it.
@@ -57,11 +62,22 @@ One collection holds two kinds of document. An event is one message as it was sa
 - Facts come from the user's own message. The previous reply and the current facts are context. A tool's result is passed to the extractor only if it was the reply itself.
 - The extractor sees all current facts and proposes; `Memory` decides. A new fact may name several facts to replace. Each is replaced only if it is the same user's, still current, said earlier and not restored since; the others stay as they are.
 - A message has the facts of its last extraction only. The extractor is shown the facts as they were without the message's own. A fact that is found again keeps its id, the others are deleted, and what they replaced is current again. But once one of its facts was replaced or restored, extracting it again changes nothing.
-- New facts are stored before old ones are closed, and each is closed by a conditional update. A crash or a second writer can leave both current, but never loses one.
+- An extraction stores its facts and closes the old ones in one transaction, so a crash leaves nothing half done.
 - `restore` leaves both facts current. A fact's changes hold ids, never text. They are only ever added to, except that a repeated extraction takes back its own.
 - `NewFact` refuses anything but a text and a tuple of ids, because a model fills it in. One malformed fact fails the whole extraction, and nothing is stored.
 - `fact_history` follows every fact that was replaced, restored or not, and lists each once.
 - A failed extraction, or one that returns a plain string, keeps the reply and marks the user's event. The mark is set before the extractor runs and cleared when the facts are stored, so a crash leaves it too.
+- A turn needs `memory.saver()`. When a run begins, the saver puts a `Run` in LangGraph's config: the user, their thread key and what they have forgotten. The middleware reads it there, and refuses to work without it. A sub-graph keeps the `Run` of its parent. An agent that a tool calls may get its caller's config, so a `Run` counts only for its own thread id and its own Memory: otherwise one user would be sent what another said.
+- Every write of text by `Memory` (message, receipt, reply, facts) is a transaction that also changes the user document, and fails if the thread key is no longer the one the run began with. Vectors are made before the transaction, because they can take long.
+- A turn changes the user document last in its transaction, because if the process dies, the lock on it blocks the user until MongoDB gives up, after a minute. Other calls wait 5 seconds and raise a `TimeoutError`.
+- A forget changes it first, so that messages wait for it. Otherwise each would make a long forget begin again. It has 50 seconds, because MongoDB ends a transaction after 60. The preview reads all events of the user in one query: one for each conversation is too slow for thousands of them.
+- A forget is one transaction that deletes and changes the thread key. The old threads are out of use from then on. They are deleted afterwards, by the forget, or by the user's next call if it was killed: `threads_left` on the user document says so. The list of threads is made before the key is read, so a newer thread is never deleted. If the forget cannot delete them it logs a warning, because it has happened. `forget_user` leaves the user document, marked `leaving`, until the threads are gone.
+- The saver looks at the key after every write, and deletes what it wrote if the key has changed. If the process is killed in between, a checkpoint stays that no one reads, until the next forget.
+- The preview is made again inside the transaction. A reply that is new since then goes, unless all are kept. More facts than shown refuse the forget, and more messages cannot come without more facts.
+- A reply may repeat a fact if the fact or its message was in its conversation before it, as said or as a memory. A reply that was sent on as a memory is followed in turn. A reply holds the ids of the messages it answers, because two turns at once may answer one message.
+- When a fact goes only because its message goes, what it had replaced is current again. The fact that replaced a forgotten one is never touched.
+- `answered_by` keeps the id of a forgotten reply. The message is not a failed one, and nobody should send it again. It is left out of the thread, because it may say again what was forgotten.
+- A message with the id of a marker is refused if it is new, and left out of a history that the caller sends. The saver leaves it out of every checkpoint too, because LangGraph stores a run's input before any hook runs.
 - LangGraph calls sync hooks inline on the async path. Hooks that touch MongoDB or the extractor therefore have an async version that runs in a thread.
 
 ## Tests

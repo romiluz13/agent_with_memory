@@ -16,7 +16,6 @@ from conftest import (
     weather,
 )
 from langchain_core.messages import HumanMessage
-from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.types import Command
 from pymongo import MongoClient
 from pymongo.database import Database
@@ -69,7 +68,7 @@ async def test_async_callers_get_memory_without_blocking_the_event_loop(
         return scripted_extractor(message, **context)
 
     with MongoClient[Document](MONGODB_URI, event_listeners=[mongodb]) as client:
-        chat = Chat(Memory(client[db.name]["memory"]), MongoDBSaver(client, db.name))
+        chat = Chat(Memory(client[db.name]["memory"]))
         chat.use(extractor, ["Nice city.", "Try the bistro."])
         mongodb.threads.clear()
 
@@ -92,7 +91,7 @@ async def test_async_callers_can_try_a_failed_turn_again(
 ) -> None:
     mongodb = ThreadRecorder()
     with MongoClient[Document](MONGODB_URI, event_listeners=[mongodb]) as client:
-        chat = Chat(Memory(client[db.name]["memory"]), MongoDBSaver(client, db.name))
+        chat = Chat(Memory(client[db.name]["memory"]))
         await ask(chat, "Hello", "first")
         question = HumanMessage("Where should I eat?")
         chat.use(replies=down())
@@ -116,7 +115,7 @@ async def test_a_resumed_turn_reads_its_memories_without_blocking_the_event_loop
 ) -> None:
     mongodb = ThreadRecorder()
     with MongoClient[Document](MONGODB_URI, event_listeners=[mongodb]) as client:
-        chat = Chat(Memory(client[db.name]["memory"]), MongoDBSaver(client, db.name))
+        chat = Chat(Memory(client[db.name]["memory"]))
         await ainvoke(chat, "I live in Paris.", "first")
         chat.use(replies=[LOOK_UP, "Rain."], tools=[weather], others=[ask_first()])
         await ainvoke(chat, "Is it raining?", "second")
