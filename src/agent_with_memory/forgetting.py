@@ -1,8 +1,8 @@
 """What goes with a fact when its user deletes it. Only `Memory` uses `Forgetting`."""
 
 import logging
-from collections.abc import Callable, Iterable
 from collections.abc import Collection as Ids
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -19,8 +19,11 @@ logger = logging.getLogger(__name__)
 
 # How long a forget may take, in seconds. A long history takes longer than the write of a turn, and
 # MongoDB ends every transaction after 60.
-PATIENCE = 50
-ADVICE = "It deletes all of it or nothing, so look whether it is still there, and try again."
+LONGEST_FORGET = 50
+ADVICE = (
+    "It deletes all of it or nothing, so look whether it is still there, and try again. If the "
+    'history is too long for that, keep more of the replies: with "all" it is fastest.'
+)
 
 
 @dataclass(frozen=True)
@@ -152,15 +155,21 @@ class Forgetting:
         shown = {one.reply.id for one in preview.replies}
         if keep != "all" and (isinstance(keep, str) or not shown.issuperset(keep)):
             raise ValueError('`keep` must be "all", or ids of replies that the preview shows.')
-        forgotten = self._delete(user, lambda: self._forget(user, preview, keep))
+        with patience():
+            self._keys.hold(user)  # If a dead process does, this fails as soon as a turn would.
+        with within(LONGEST_FORGET, ADVICE):
+            forgotten = self._keys.transaction(lambda: self._forget(user, preview, keep))
         try:
             self._keys.clear(user)
         except (PyMongoError, TimeoutError):
             # It is forgotten, and the caller has to know. No one reads the old threads any more.
-            logger.warning("Old threads are still stored. The user's next call deletes them.")
+            logger.warning("Old threads are still stored. The user's next turn deletes them.")
         return forgotten
 
     def _forget(self, user: str, shown: Preview, keep: Ids[str] | Literal["all"]) -> Forgotten:
+        # First, unlike in a turn. Otherwise what the user says meanwhile gets in between, and a
+        # forget that takes longer than they need for a message would begin again each time.
+        self._keys.hold(user)
         now = self._what_goes(user, shown.fact.id)
         facts = _facts_that_go(now)
         # No more messages either: each goes because of a fact that came from it.
@@ -185,24 +194,11 @@ class Forgetting:
         return Forgotten(tuple(facts), tuple(messages), tuple(replies), tuple(kept))
 
     def forget_user(self, user: str) -> None:
-        def steps() -> None:
-            self._collection.delete_many({"user": user})
-            self._keys.change(user, leaving=True)
-
-        self._delete(user, steps)
-        self._keys.clear(user)
-
-    def _delete[T](self, user: str, steps: Callable[[], T]) -> T:
-        def held() -> T:
-            # First, unlike in a turn. Otherwise what the user says meanwhile gets in between, and
-            # a forget that takes longer than they need for a message would begin again each time.
-            self._keys.hold(user)
-            return steps()
-
         with patience():
-            self._keys.hold(user)  # If a dead process does, this fails as soon as a turn would.
-        with within(PATIENCE, ADVICE):
-            return self._keys.transaction(held)
+            self._keys.change(user, leaving=True)
+        # Again if a newer call has marked them once more, so that nothing is left at the end.
+        while self._keys.is_leaving(user):
+            self._keys.clear(user)
 
     def _find(self, where: Document) -> list[Document]:
         """The documents, the one that was said first first."""

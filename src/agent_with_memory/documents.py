@@ -40,7 +40,8 @@ class Event:
     text: str
     time: datetime
     extraction_failed: bool  # Also true while its facts are being extracted.
-    # The reply's id, also after that reply was forgotten. None if the turn failed or still runs.
+    # The reply's id, also after that reply was forgotten. None for a reply, and for a message whose
+    # turn failed or still runs.
     answered_by: str | None
     receipt: Receipt | None  # None for a reply, and for a message that recall has not reached.
 

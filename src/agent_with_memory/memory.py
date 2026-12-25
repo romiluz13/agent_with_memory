@@ -422,7 +422,11 @@ class Memory:
         return self._forgetting.forget(user, preview, keep)
 
     def forget_user(self, user: str) -> None:
-        """Delete everything stored about a user, their LangGraph threads included."""
+        """Delete everything stored about a user, their LangGraph threads included.
+
+        It goes in parts. If it raises or is killed, call it again, or the user's next turn deletes
+        the rest before it stores anything.
+        """
         self._forgetting.forget_user(user)
 
     def _own_event(self, user: str, event_id: str) -> dict[str, Any]:

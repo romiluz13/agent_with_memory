@@ -1,6 +1,7 @@
 """What a user deletes is gone: from the facts, the messages and the LangGraph checkpoints."""
 
 import asyncio
+import contextvars
 import multiprocessing
 import os
 import signal
@@ -310,6 +311,68 @@ def test_a_user_with_very_many_threads_can_be_forgotten(chat: Chat, db: Database
     assert db["checkpoints"].count_documents({}) == 0
 
 
+@pytest.mark.parametrize("nth", [1, 2, 4], ids=["texts", "threads", "the mark"])
+def test_who_comes_back_while_they_are_being_forgotten_loses_nothing_new(
+    chat: Chat, db: Database[Document], nth: int
+) -> None:
+    """Not even a message with the id of an old one, which the slow call is about to delete."""
+    chat.say(HumanMessage("I live in Paris.", id="home"))
+    comes_back = Before("delete", nth, lambda: chat.say(HumanMessage("I like Rome.", id="home")))
+
+    slowed(db, comes_back).forget_user("alice")
+
+    assert said(chat) == ["I like Rome.", "ok"]
+    assert places_holding("Paris", db) == set()
+    chat.say("Hello")
+    assert request(chat)[-3:] == ["I like Rome.", "ok", "Hello"]
+
+
+def test_a_turn_that_runs_when_its_user_is_forgotten_stores_nothing_more(
+    chat: Chat, db: Database[Document]
+) -> None:
+    chat.say("I live in Paris.")
+    key = chat.memory.thread_key("alice")
+    refused = []
+
+    def goes_on() -> None:
+        with pytest.raises(ForgottenError):
+            chat.memory.remember("alice", "first", HumanMessage("LATE"), key=key)
+        refused.append(True)
+
+    slowed(db, Before("delete", 1, goes_on)).forget_user("alice")
+
+    assert refused
+    assert db["memory"].count_documents({}) == 0
+
+
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+def test_forgetting_a_user_also_finishes_a_newer_call_that_was_killed(
+    chat: Chat, db: Database[Document]
+) -> None:
+    chat.say("I live in Paris.")
+    newer = Before("delete", 1, lambda: dies(db, lambda m: m.forget_user("alice"), "aggregate"))
+
+    slowed(db, newer).forget_user("alice")
+
+    assert db["memory"].count_documents({}) == 0
+    assert places_holding("Paris", db) == set()
+
+
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+def test_a_long_history_is_deleted_in_parts_that_stay_deleted(
+    chat: Chat, db: Database[Document]
+) -> None:
+    """One transaction for all of it would take longer than MongoDB allows, each time again."""
+    chat.memory.thread_key("alice")
+    db["memory"].insert_many([{"kind": "event", "user": "alice"} for _ in range(3500)])
+
+    dies(db, lambda memory: memory.forget_user("alice"), "delete", nth=2)
+
+    assert 0 < db["memory"].count_documents({"user": "alice"}) < 3500
+    chat.memory.forget_user("alice")
+    assert db["memory"].count_documents({}) == 0
+
+
 # What the preview shows, and what a forget does with it
 
 
@@ -602,6 +665,9 @@ def test_only_replies_that_were_shown_can_be_kept(chat: Chat) -> None:
 def test_if_more_would_go_than_shown_nothing_does_and_the_error_has_a_new_preview(
     chat: Chat, more: str
 ) -> None:
+    chat.use(replies=[LOOK_UP], tools=[weather], others=[ask_first()])
+    chat.say("Is it raining?", conversation="paused")
+    chat.use()
     chat.say("I have a cat.")
     cat = the_fact(chat.memory, "Has a cat")
     chat.say(HumanMessage("I live in Rome.", id="rome"))
@@ -620,6 +686,7 @@ def test_if_more_would_go_than_shown_nothing_does_and_the_error_has_a_new_previe
     assert [chat.memory.current_facts("alice"), chat.memory.events("alice", "first")] == before
     new = refused.value.preview
     assert new == chat.memory.preview("alice", rome.id)
+    assert new.waiting == ("paused",)
     assert [f.text for f in (*new.replaced, *new.others)] == [
         "Likes Rome" if more == "a fact" else "Has a cat"
     ]
@@ -647,13 +714,14 @@ def test_the_preview_names_the_conversations_that_wait_for_approval(chat: Chat) 
     chat.say("I live in Paris.")
     paris = the_fact(chat.memory)
     setup: Any = {"tools": [weather], "others": [ask_first()]}
-    for conversation in ("approved", "paused"):
+    paused = '["paused"]'  # A thread id has such characters around the name.
+    for conversation in ("approved", paused):
         chat.use(replies=[LOOK_UP, "Rain."], **setup)
         chat.say("Is it raining?", conversation=conversation)
     chat.use(replies=["Rain."], **setup)
     approve(chat, "approved")
 
-    assert chat.memory.preview("alice", paris.id).waiting == ("paused",)
+    assert chat.memory.preview("alice", paris.id).waiting == (paused,)
 
     saver, chat.saver = chat.saver, None  # type: ignore[assignment]
     chat.use(replies=[LOOK_UP], **setup)
@@ -662,7 +730,7 @@ def test_the_preview_names_the_conversations_that_wait_for_approval(chat: Chat) 
     question = HumanMessage("Is it raining?")
     graph.compile(checkpointer=saver).invoke({"messages": [question]}, config)
 
-    assert set(chat.memory.preview("alice", paris.id).waiting) == {"paused", "sub-graph"}
+    assert set(chat.memory.preview("alice", paris.id).waiting) == {paused, "sub-graph"}
 
 
 def test_a_message_that_two_turns_answered_loses_both_replies(
@@ -752,7 +820,8 @@ class Before(CommandListener):
             self._left -= 1
             if not self._left:
                 self.session = event.command.get("lsid")
-                self._act()
+                # Another process would not be in this one's transaction either.
+                contextvars.Context().run(self._act)
 
     def succeeded(self, event: Any) -> None: ...
 
@@ -833,7 +902,7 @@ def test_a_forget_that_is_killed_did_all_or_nothing_and_the_next_call_works(
 @pytest.mark.parametrize(
     ("command", "nth"),
     [("aggregate", 1), ("delete", 3)],
-    ids=["before it clears the threads", "while it clears them"],
+    ids=["before it deletes anything", "while it deletes the threads"],
 )
 def test_if_forgetting_a_user_is_killed_a_later_call_deletes_the_rest(
     chat: Chat, db: Database[Document], command: str, nth: int, then: str
@@ -842,8 +911,8 @@ def test_if_forgetting_a_user_is_killed_a_later_call_deletes_the_rest(
 
     dies(db, lambda memory: memory.forget_user("alice"), command, nth)
 
-    left = places_holding("Paris", db)
-    assert left and "memory.text" not in left
+    assert ("memory.text" in places_holding("Paris", db)) == (command == "aggregate")
+    assert places_holding("Paris", db)
     assert db["memory"].distinct("_id", {"leaving": True}) == [{"user": "alice"}], "to find it by"
     if then == "the user comes back":
         dies(db, lambda memory: memory.thread_key("alice"), "aggregate")  # Killed too.
@@ -901,12 +970,10 @@ def test_a_forget_that_takes_too_long_says_what_is_true(
 ) -> None:
     chat.say("I live in Paris.")
     preview = chat.memory.preview("alice", the_fact(chat.memory).id)
-    monkeypatch.setattr("agent_with_memory.forgetting.PATIENCE", 1e-6)
+    monkeypatch.setattr("agent_with_memory.forgetting.LONGEST_FORGET", 1e-6)
 
-    with pytest.raises(TimeoutError, match="all of it or nothing"):
+    with pytest.raises(TimeoutError, match=r"all of it or nothing.* keep"):
         chat.memory.forget("alice", preview, keep="all")
-    with pytest.raises(TimeoutError, match="all of it or nothing"):
-        chat.memory.forget_user("alice")
 
     assert the_fact(chat.memory) == preview.fact
 
@@ -923,7 +990,7 @@ def test_a_forget_that_cannot_delete_the_old_threads_has_happened_all_the_same(
 
     assert forgotten.facts == (preview.fact.id,)
     [warning] = caplog.records
-    assert "next call" in warning.message
+    assert "next turn" in warning.message
     left = places_holding("Paris", db)
     assert left and "memory.text" not in left
     chat.say("Hello")

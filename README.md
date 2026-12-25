@@ -129,16 +129,17 @@ The preview also shows:
 - `same_text`: other current facts that say the same. They stay, so forget them as well if you want them gone.
 - `waiting`: conversations in which a turn waits for approval. That turn ends.
 
-`forget` deletes the facts, messages and replies all at once, or nothing. The checkpoints go right after. From that moment no one reads them, but if the process is killed in between, they stay in the database until the user's next call. A reply that came after the preview goes too, unless `keep` is `"all"`. If more facts or messages would go than you saw, nothing is deleted and a `PreviewChangedError` brings a new `preview`.
+`forget` deletes the facts, messages and replies all at once, or nothing. The checkpoints go right after. From that moment no one reads them, but if the process is killed in between, they stay in the database until the user's next turn or `forget`. A reply that came after the preview goes too, unless `keep` is `"all"`. If more facts or messages would go than you saw, nothing is deleted and a `PreviewChangedError` brings a new `preview`.
 
-`memory.forget_user("alice")` deletes everything stored about a user. If it raises or is killed, call it again. Until the last checkpoint is deleted, a document with `leaving: true` tells whose are left.
+`memory.forget_user("alice")` deletes everything stored about a user, however much it is. It goes in parts, and turns that still run are refused from the start. If it raises or is killed, call it again: until then `current_facts` and `events` may show what is left, and a document with `leaving: true` tells whose it is. If Alice comes back first, her next turn deletes the rest before it stores anything, and nothing new is lost.
 
 What it costs:
 
 - Every thread of the user is made again from the messages that remain, so the tool calls of earlier turns are gone from the thread. A turn that waits for approval cannot go on, in any of the user's conversations.
-- A turn that runs meanwhile raises a `ForgottenError`, and its reply is not stored. Send the message again. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`.
-- What the user says during a forget waits for it, and then raises the same error. A call that waits for 5 seconds raises a `TimeoutError`. This can also happen for about a minute after a process was killed at the wrong moment.
-- A forget may take 50 seconds, and raises a `TimeoutError` after that. With a local MongoDB, one took 6 seconds for 30,000 turns.
+- A turn that runs meanwhile raises a `ForgottenError` (this and `PreviewChangedError` are imported from `agent_with_memory`), and its reply is not stored. Send the message again. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`.
+- What the user says during a `forget` waits for it, and then raises the same error. A call that waits for 5 seconds raises a `TimeoutError`. This can also happen for about a minute after a process was killed at the wrong moment.
+- `forget` may take 50 seconds, and raises a `TimeoutError` after that. With a local MongoDB that has 2 GB of memory, 30,000 turns took 5 seconds. From about 40,000 turns on, "keep none" ran out of time, and trying again does not help. Keep more of the replies then: with `keep="all"`, 100,000 turns took 14 seconds.
+- `forget_user` has no such limit. It took 18 seconds for 100,000 turns.
 
 What it cannot reach:
 

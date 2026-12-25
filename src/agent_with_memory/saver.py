@@ -8,8 +8,9 @@ one reads, and every other write of text needs the key that its run began with.
 
 import json
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from itertools import batched
 from typing import Any
 
@@ -35,6 +36,8 @@ CHECKPOINTS, WRITES = "checkpoints", "checkpoint_writes"
 RUN = "agent_with_memory_run"
 # How long a call may wait for another process, in seconds.
 PATIENCE = 5
+# How many documents or threads are deleted at once.
+BATCH = 1000
 
 
 class ForgottenError(RuntimeError):
@@ -69,7 +72,7 @@ class ThreadKeys:
     def begin(self, user: str) -> str:
         """The user's key, for something that begins now.
 
-        First deletes the threads that a forget left behind, in case its process died.
+        First deletes what a forget left behind, in case its process died.
         """
         while (document := self._document(user)) is None or "threads_left" in document:
             if document is None:
@@ -91,7 +94,7 @@ class ThreadKeys:
         document = self._document(run.user)
         return document is not None and document["key"] == run.key
 
-    def write(self, user: str, key: str, changes: Callable[[], None]) -> None:
+    def write(self, user: str, key: str, changes: Callable[[], object]) -> None:
         """Make the changes, all or none. Raises if something was forgotten since `key` was read."""
 
         def steps() -> None:
@@ -112,15 +115,16 @@ class ThreadKeys:
     def hold(self, user: str) -> None:
         """Let nobody else write for the user until this transaction ends.
 
-        Outside of a transaction it only waits until nobody else holds them.
+        Outside of a transaction it only waits until nobody else holds them. It does nothing for a
+        user without a document, of whom nothing is stored.
         """
         self._collection.update_one(_of(user), {"$inc": {"writes": 1}})
 
     def change(self, user: str, *, leaving: bool = False) -> None:
-        """Leave all the user's threads behind. The last step of a forget's transaction.
+        """Leave all the user's threads behind, and refuse every turn that runs. `clear` comes next.
 
-        When everything of a user goes, their document has to stay until the threads are deleted.
-        Nothing else would tell that there are any. `leaving` marks it, and `clear` deletes it.
+        `leaving` says that everything of the user goes. Their document stays until the rest is
+        deleted, because nothing else would tell that there is any.
         """
         marks = {"threads_left": True, **({"leaving": True} if leaving else {})}
         new = {"kind": "user", "key": str(ObjectId()), **marks}
@@ -134,9 +138,10 @@ class ThreadKeys:
             return session.with_transaction(lambda _: steps(), read_preference=primary)
 
     def clear(self, user: str) -> None:
-        """Delete the user's threads that are not under their key.
+        """Delete the user's threads that are not under their key, and all the rest if they leave.
 
-        No run reads them again, so anyone may do this at any time, and two may do it at once.
+        Anyone may do this at any time, and two may do it at once. What a forget leaves behind while
+        this runs may still be there afterwards, and the user's document says so.
         """
         stored = {
             thread["_id"]
@@ -148,17 +153,33 @@ class ThreadKeys:
         # Read after the threads: then one that begins under a newer key cannot be among them.
         document = self._document(user)
         key = document and document["key"]
+        leaving = document is not None and "leaving" in document
+        if leaving:
+            self._delete_all(user, str(key))
         left = [thread_id for thread_id in stored if not key or not thread_id.endswith(key)]
-        for some in batched(left, 1000):
+        for some in batched(left, BATCH):
             for name in (CHECKPOINTS, WRITES):
                 self._database[name].delete_many({"thread_id": {"$in": some}})
         # Only under this key: a newer forget has left threads that are not in the list.
         cleared = {**_of(user), "key": key}
         with patience():
-            if document and "leaving" in document:
+            if leaving:
                 self._collection.delete_one(cleared)
             else:
                 self._collection.update_one(cleared, {"$unset": {"threads_left": True}})
+
+    def _delete_all(self, user: str, key: str) -> None:
+        """Delete everything but the threads, in parts: MongoDB ends a transaction that is long."""
+        ids = [document["_id"] for document in self._collection.find({"user": user}, {"_id": 1})]
+        # Only under this key. A user who is back has a new one, and maybe a message with an old id.
+        with suppress(ForgottenError):
+            for some in batched(ids, BATCH):
+                those = {"user": user, "_id": {"$in": some}}
+                self.write(user, key, partial(self._collection.delete_many, those))
+
+    def is_leaving(self, user: str) -> bool:
+        document = self._document(user)
+        return document is not None and "leaving" in document
 
     def waiting(self, user: str) -> tuple[str, ...]:
         """The user's conversations in which a turn waits for approval."""
