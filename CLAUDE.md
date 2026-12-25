@@ -1,128 +1,45 @@
-# Agent With Memory 2.0 (AWM 2.0)
+# agent_with_memory
 
-> Production-ready AI agent framework with advanced multi-layer memory architecture.
+Memory for LangChain agents, on LangGraph and MongoDB. People read this code to learn from it, so keep it small and clear.
 
-## Project Overview
-
-AWM 2.0 is a sophisticated AI agent framework that implements a 7-type memory system inspired by cognitive science. The system uses MongoDB for persistent storage with vector search capabilities.
-
-## Architecture
-
-```
-src/
-├── core/           # Agent core (BaseAgent, AgentConfig, AgentState)
-├── memory/         # 7-type memory system
-│   ├── base.py         # Memory model, MemoryType enum
-│   ├── manager.py      # MemoryManager orchestration
-│   ├── episodic.py     # Conversation history
-│   ├── semantic.py     # Knowledge/facts
-│   ├── procedural.py   # How-to knowledge
-│   ├── working.py      # Short-term context
-│   ├── cache.py        # Fast retrieval cache
-│   ├── entity.py       # LLM-extracted entities (NEW)
-│   └── summary.py      # Compressed context (NEW)
-├── context/        # Context engineering (NEW)
-│   ├── engineer.py     # Token monitoring, auto-compress
-│   └── summarizer.py   # LLM summarization
-├── tools/          # Agent tools
-│   ├── mcp_toolkit.py  # MCP integration
-│   └── summary_tools.py # Summary expansion tools (NEW)
-├── services/       # External services
-│   ├── embeddings.py   # Voyage AI embeddings
-│   └── vector_search.py # MongoDB vector search
-└── utils/          # Utilities and config
-```
-
-## Memory Types
-
-| Type | Purpose | Store |
-|------|---------|-------|
-| EPISODIC | Conversation history | episodic_memories |
-| SEMANTIC | Facts and knowledge | semantic_memories |
-| PROCEDURAL | How-to knowledge | procedural_memories |
-| WORKING | Short-term context | working_memories |
-| CACHE | Fast retrieval | cache_memories |
-| ENTITY | Extracted entities | entity_memories |
-| SUMMARY | Compressed context | summary_memories |
-
-## Key Patterns
-
-### Mark-as-Summarized (Not Delete)
-Messages are marked with `summary_id` when compressed, preserving audit trail:
-```python
-await episodic.mark_as_summarized(agent_id, thread_id, summary_id)
-```
-
-### Context Compression at 80%
-Auto-compress when token usage exceeds threshold:
-```python
-if context_engineer.should_compress(context, model):
-    await context_engineer.summarize_and_offload(context, memory_manager, llm)
-```
-
-### Entity Extraction
-LLM extracts PERSON, ORGANIZATION, LOCATION, SYSTEM, CONCEPT:
-```python
-entities = await memory_manager.extract_entities(text, agent_id, llm)
-```
+Version 2 is being built on the `v2` branch. Version 1 is at the tag `v1`; nothing from it is reused.
 
 ## Commands
 
-- `/test` - Run pytest on tests/
-- `/lint` - Run linting checks
-- `/typecheck` - Run mypy type checking
-- `/memory-status` - Show memory layer statistics
-
-## Style Guidelines
-
-- **Python**: 3.11+, async/await, type hints
-- **Imports**: Group stdlib, third-party, local
-- **Docstrings**: Google style
-- **Line Length**: 100 chars max
-- **Naming**: snake_case for functions/vars, PascalCase for classes
-
-## Environment Variables
-
 ```bash
-MONGODB_URI=mongodb+srv://...
-OPENAI_API_KEY=sk-...
-ANTHROPIC_API_KEY=sk-ant-...
-VOYAGE_API_KEY=pa-...
+uv sync                          # install, from uv.lock
+docker compose up -d --wait      # start local MongoDB on 127.0.0.1:27017
+uv run ruff check && uv run ruff format --check
+uv run mypy
+uv run pytest                    # needs MongoDB, no API key
+
+# The same on the oldest supported Python. Run it after the above: both use one test database.
+uv run --isolated --python 3.12 ruff check
+uv run --isolated --python 3.12 mypy
+uv run --isolated --python 3.12 pytest
+
+docker compose down -v           # remove MongoDB and its data
 ```
 
-## Key Dependencies
+If port 27017 is taken, set `MONGODB_PORT` for Docker Compose and `MONGODB_URI` for the tests. The tests empty the database `agent_with_memory_test`.
 
-- `motor` - Async MongoDB driver
-- `langchain` / `langchain-core` - LLM orchestration
-- `langgraph` - Agent state graphs
-- `voyageai` - Embeddings (1024 dimensions)
-- `pydantic` - Data validation
+## Modules
 
-## Testing
+- `src/agent_with_memory/memory.py`: `Memory`, the only code that queries the collection. Every query names its user.
+- `src/agent_with_memory/middleware.py`: `MemoryMiddleware`, the only code that knows the shape of messages and requests. It stores each message, recalls facts before a turn and extracts facts after the reply. `Extractor` is the callable it takes.
 
-```bash
-# Run all tests
-python -m pytest tests/ -v
+One collection holds two kinds of document. An event is one message as it was said, and its id is the LangChain message id. A fact is one statement about a user, with the event it came from.
 
-# Run specific module tests
-python -m pytest tests/memory/test_entity.py -v
-```
+## Rules the tests hold
 
-## Common Tasks
+- `memory.config(user, conversation)` makes the thread id, and the middleware reads the user and conversation back from it. A thread id of any other form is refused. The check catches mistakes; it does not prove who made the id. Never build one by hand.
+- `before_agent` decides which message is the user's, and its id is kept for the turn. Never look for "the last HumanMessage" later, because other middleware may have added one.
+- Recalled text goes into the current user message of the request only. It never enters the graph's messages, so it is never checkpointed.
+- Recall gives the 10 newest facts and reads the collection directly, so a fact is there in the next turn without waiting for a search index.
+- Facts come from the user's own message. The previous reply is context; tool results and recalled text are never passed to the extractor.
+- A failed extraction, or one that returns a plain string, keeps the reply and marks the user's event.
+- LangGraph calls sync hooks inline on the async path. Hooks that touch MongoDB or the extractor therefore have an async version that runs in a thread.
 
-### Adding a New Memory Type
-1. Add to `MemoryType` enum in `base.py`
-2. Create store class in `memory/`
-3. Register in `MemoryManager.__init__`
-4. Create MongoDB collection with vector index
+## Tests
 
-### Modifying Entity Extraction
-Edit `src/memory/entity.py`:
-- `ENTITY_TYPES` - Add/remove entity categories
-- `EXTRACTION_PROMPT` - Modify LLM prompt
-- `ExtractionConfig` - Change model/provider
-
-### Context Compression Settings
-Edit `src/context/engineer.py`:
-- `MODEL_TOKEN_LIMITS` - Add model limits
-- `DEFAULT_THRESHOLD` - Change compression trigger (default 0.80)
+There is one seam: a real `create_agent` with the middleware, on a real MongoDB, with a scripted model that keeps the requests it was sent (`tests/conftest.py`). Test what the model was sent, what `Memory` returns and what the raw database holds. When a test claims text is absent, first show that the same scan finds text that is there.
