@@ -19,7 +19,7 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import ConnectionFailure
 
-from agent_with_memory import Extractor, Memory, MemoryMiddleware
+from agent_with_memory import Extractor, Fact, Memory, MemoryMiddleware, NewFact
 
 MONGODB_URI = os.environ.get("MONGODB_URI", "mongodb://127.0.0.1:27017/?directConnection=true")
 
@@ -49,11 +49,17 @@ class ScriptedModel(GenericFakeChatModel):
         return "\n".join(message.text for message in self.requests[-1])
 
 
-def scripted_extractor(message: str, *, previous_reply: str | None) -> list[str]:
-    return {
-        "I live in Paris.": ["Lives in Paris"],
-        "I have a cat.": ["Has a cat"],
-    }.get(message, [])
+def scripted_extractor(
+    message: str, *, previous_reply: str | None, current_facts: Sequence[Fact]
+) -> list[NewFact]:
+    """Knows that a user lives in one place and may have many pets."""
+    match message.removesuffix(".").split():
+        case ["I", "live", "in", city]:
+            homes = (fact.id for fact in current_facts if fact.text.startswith("Lives in"))
+            return [NewFact(f"Lives in {city}", replaces=tuple(homes))]
+        case ["I", "have", "a", pet]:
+            return [NewFact(f"Has a {pet}")]
+    return []
 
 
 @pytest.fixture(scope="session")

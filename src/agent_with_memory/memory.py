@@ -25,13 +25,40 @@ class Event:
 
 
 @dataclass(frozen=True)
+class Change:
+    """One change to a fact: a newer fact replaced it, or the user restored it."""
+
+    time: datetime
+    replaced_by: str | None  # The newer fact's id. None means the user restored this one.
+
+
+@dataclass(frozen=True)
 class Fact:
-    """One statement about one user, and the event it came from."""
+    """One statement about one user, and the event it came from. `time` is when it was said."""
 
     id: str
     text: str
     source: str
     time: datetime
+    current: bool
+    changes: tuple[Change, ...]
+
+
+@dataclass(frozen=True)
+class NewFact:
+    """A fact to store. `replaces` holds the ids of the current facts that it makes untrue."""
+
+    text: str
+    replaces: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # Checked here because a language model fills these in, whatever the types say.
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("A fact needs a text.")
+        if not isinstance(self.replaces, tuple) or not all(
+            isinstance(fact_id, str) for fact_id in self.replaces
+        ):
+            raise ValueError(f"`replaces` must be a tuple of fact ids, not {self.replaces!r}.")
 
 
 class Memory:
@@ -76,25 +103,62 @@ class Memory:
             }
         )
 
-    def remember_facts(self, user: str, source: str, texts: Sequence[str]) -> None:
-        """Store facts found in the event `source`, which must be this user's own."""
-        if isinstance(texts, str):
-            raise TypeError("Facts must be a list of strings, not one string.")
+    def remember_facts(self, user: str, source: str, facts: Sequence[NewFact]) -> None:
+        """Store facts found in the event `source`, which must be this user's own.
+
+        `replaces` is only a proposal. Of the facts it names, those that are this user's, current
+        and said earlier are replaced. The others stay as they are.
+        """
         event = self._collection.find_one({"_id": source, "kind": "event", "user": user})
         if event is None:
             raise ValueError(f"User {user!r} has no message {source!r}.")
-        if texts:
-            self._collection.insert_many(
-                {
-                    "_id": str(ObjectId()),
-                    "kind": "fact",
-                    "user": user,
-                    "text": text,
-                    "source": source,
-                    "time": event["time"],
-                }
-                for text in texts
-            )
+        if not facts:
+            return
+        now = datetime.now(UTC)
+        documents = [
+            {
+                "_id": str(ObjectId()),
+                "kind": "fact",
+                "user": user,
+                "text": fact.text,
+                "source": source,
+                "time": event["time"],
+                "current": True,
+                "current_since": now,
+                "changes": [],
+            }
+            for fact in facts
+        ]
+        # Stored before the old facts are closed, so that a crash in between loses nothing.
+        self._collection.insert_many(documents)
+        for fact, document in zip(facts, documents, strict=True):
+            if fact.replaces:
+                self._collection.update_many(
+                    {
+                        "_id": {"$in": fact.replaces},
+                        "kind": "fact",
+                        "user": user,
+                        "current": True,
+                        "time": {"$lt": event["time"]},
+                    },
+                    {
+                        "$set": {"current": False},
+                        "$push": {"changes": {"time": now, "replaced_by": document["_id"]}},
+                    },
+                )
+
+    def restore(self, user: str, fact_id: str) -> None:
+        """Make a replaced fact current again. The fact that replaced it stays current too."""
+        now = datetime.now(UTC)
+        result = self._collection.update_one(
+            {"_id": fact_id, "kind": "fact", "user": user, "current": False},
+            {
+                "$set": {"current": True, "current_since": now},
+                "$push": {"changes": {"time": now, "replaced_by": None}},
+            },
+        )
+        if not result.matched_count:
+            raise ValueError(f"User {user!r} has no replaced fact {fact_id!r}.")
 
     def mark_extraction_failed(self, user: str, source: str) -> None:
         """Record on the event that its facts were not saved."""
@@ -103,10 +167,42 @@ class Memory:
         )
 
     def recall(self, user: str) -> list[Fact]:
-        """The user's newest facts, newest first. Reads the collection, so a new fact is there."""
-        found = self._collection.find({"kind": "fact", "user": user})
-        newest = found.sort([("time", DESCENDING), ("_id", DESCENDING)]).limit(NEWEST_FACTS)
-        return [Fact(fact["_id"], fact["text"], fact["source"], fact["time"]) for fact in newest]
+        """The facts to send with a turn: the ones that became current last."""
+        return self.current_facts(user, limit=NEWEST_FACTS)
+
+    def current_facts(self, user: str, limit: int = 0) -> list[Fact]:
+        """The user's current facts, the last to become current first. All of them without a limit.
+
+        Reads the collection and not a search index, so a new fact is there at once.
+        """
+        found = self._collection.find({"kind": "fact", "user": user, "current": True})
+        newest = found.sort([("current_since", DESCENDING), ("_id", DESCENDING)]).limit(limit)
+        return [_fact(document) for document in newest]
+
+    def fact_history(self, user: str, fact_id: str) -> list[Fact]:
+        """A fact and every fact behind it: those it replaced, those they replaced, and so on.
+
+        Each is listed once, the last said first. A fact that was restored is still listed, because
+        its changes tell what happened.
+        """
+        users_facts = {"kind": "fact", "user": user}
+        found = self._collection.aggregate(
+            [
+                {"$match": {"_id": fact_id, **users_facts}},
+                {
+                    "$graphLookup": {
+                        "from": self._collection.name,
+                        "startWith": "$_id",
+                        "connectFromField": "_id",
+                        "connectToField": "changes.replaced_by",
+                        "restrictSearchWithMatch": users_facts,
+                        "as": "older",
+                    }
+                },
+            ]
+        )
+        history = [_fact(document) for fact in found for document in (fact, *fact["older"])]
+        return sorted(history, key=lambda fact: (fact.time, fact.id), reverse=True)
 
     def events(self, user: str, conversation: str) -> list[Event]:
         """A conversation as it was said, oldest first."""
@@ -121,6 +217,17 @@ class Memory:
             )
             for event in found.sort("time", ASCENDING)
         ]
+
+
+def _fact(document: dict[str, Any]) -> Fact:
+    return Fact(
+        id=document["_id"],
+        text=document["text"],
+        source=document["source"],
+        time=document["time"],
+        current=document["current"],
+        changes=tuple(Change(**change) for change in document["changes"]),
+    )
 
 
 def _thread_id(user: str, conversation: str) -> str:

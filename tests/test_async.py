@@ -12,7 +12,7 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.monitoring import CommandListener
 
-from agent_with_memory import Memory
+from agent_with_memory import Memory, NewFact
 
 
 async def ainvoke(chat: Chat, text: str, conversation: str) -> str:
@@ -52,9 +52,9 @@ async def test_async_callers_get_memory_without_blocking_the_event_loop(
 ) -> None:
     mongodb, extraction = ThreadRecorder(), set()
 
-    def extractor(message: str, *, previous_reply: str | None) -> list[str]:
+    def extractor(message: str, **context: Any) -> list[NewFact]:
         extraction.add(threading.get_ident())
-        return scripted_extractor(message, previous_reply=previous_reply)
+        return scripted_extractor(message, **context)
 
     with MongoClient[Document](MONGODB_URI, event_listeners=[mongodb]) as client:
         chat = Chat(Memory(client[db.name]["memory"]), MongoDBSaver(client, db.name))
