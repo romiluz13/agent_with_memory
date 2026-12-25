@@ -1,25 +1,29 @@
-"""One seam: a real agent and a real MongoDB, with the model and the extractor scripted."""
+"""One seam: a real agent and a real MongoDB. The model, extractor and embeddings are scripted."""
 
 import os
-from collections.abc import Iterable, Iterator, Sequence
+import re
+import time
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
 import pytest
 from langchain.agents import create_agent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddleware
 from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatResult
 from langchain_core.runnables import Runnable
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from pydantic import Field
 from pymongo import MongoClient
 from pymongo.database import Database
-from pymongo.errors import ConnectionFailure
+from pymongo.errors import ConnectionFailure, OperationFailure
 
-from agent_with_memory import Extractor, Fact, Memory, MemoryMiddleware, NewFact
+from agent_with_memory import Extractor, Fact, Memory, MemoryMiddleware, Mode, NewFact
 
 MONGODB_URI = os.environ.get("MONGODB_URI", "mongodb://127.0.0.1:27017/?directConnection=true")
 
@@ -49,6 +53,20 @@ class ScriptedModel(GenericFakeChatModel):
         return "\n".join(message.text for message in self.requests[-1])
 
 
+@tool
+def weather() -> str:
+    """Look up the weather."""
+    return "TOOL RESULT"
+
+
+LOOK_UP = AIMessage("LET ME LOOK", tool_calls=[{"name": "weather", "args": {}, "id": "1"}])
+
+
+def ask_first() -> HumanInTheLoopMiddleware[Any, Any, Any]:
+    """Pauses a turn before it looks up the weather."""
+    return HumanInTheLoopMiddleware(interrupt_on={"weather": True})
+
+
 def scripted_extractor(
     message: str, *, previous_reply: str | None, current_facts: Sequence[Fact]
 ) -> list[NewFact]:
@@ -62,6 +80,20 @@ def scripted_extractor(
     return []
 
 
+class Meanings(Embeddings):
+    """Vectors that are close when two texts are about the same thing, whatever words they use."""
+
+    TOPICS = ("dinner eat paella shellfish", "umbrella rain weather")
+
+    def embed_query(self, text: str) -> list[float]:
+        words = set(re.findall(r"\w+", text.lower()))
+        return [0.1, *(float(len(words & set(topic.split()))) for topic in self.TOPICS)]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        assert all(text.strip() for text in texts), "providers refuse an empty text"
+        return [self.embed_query(text) for text in texts]
+
+
 @pytest.fixture(scope="session")
 def client() -> Iterator[MongoClient[Document]]:
     with MongoClient[Document](MONGODB_URI, serverSelectionTimeoutMS=3000) as client:
@@ -72,10 +104,24 @@ def client() -> Iterator[MongoClient[Document]]:
         yield client
 
 
-@pytest.fixture
-def db(client: MongoClient[Document]) -> Database[Document]:
-    """One database, emptied before each test."""
+@pytest.fixture(scope="session")
+def indexed(client: MongoClient[Document]) -> Database[Document]:
+    """The test database with its indexes, which take seconds to build and so are built once."""
     db = client["agent_with_memory_test"]
+    memory = Memory(db["memory"], Meanings())
+    try:
+        memory.create_indexes()
+    except OperationFailure:  # The definitions have changed since the last run.
+        db["memory"].drop()
+        memory.create_indexes()
+    return db
+
+
+@pytest.fixture
+def db(indexed: Database[Document]) -> Database[Document]:
+    """The test database, emptied before each test."""
+    db = indexed
+    db.drop_collection("system.profile")  # A test that profiles leaves it, and it is read-only.
     for name in db.list_collection_names():
         db[name].delete_many({})
     return db
@@ -100,12 +146,13 @@ class Chat:
         replies: Iterable[AIMessage | str] = ("ok",) * 9,
         tools: Sequence[BaseTool] = (),
         others: Sequence[AgentMiddleware[Any, Any, Any]] = (),
+        mode: Mode = "facts",
     ) -> None:
         self.model = ScriptedModel(messages=iter(replies))
         self.agent = create_agent(
             self.model,
             tools,
-            middleware=[MemoryMiddleware(self.memory, extractor), *others],
+            middleware=[MemoryMiddleware(self.memory, extractor, mode), *others],
             checkpointer=self.saver,
         )
 
@@ -117,6 +164,38 @@ class Chat:
             {"messages": [message]}, self.memory.config(user, conversation)
         )
         return result
+
+    def recalled(self, text: str = "Hello", user: str = "alice") -> list[str]:
+        """The memories that the model is sent with this message, without their dates."""
+        self.say(text, user, conversation="asking")
+        return re.findall(r"^- \S+ \S+ UTC.*?: (.*)$", self.model.last_request, re.MULTILINE)
+
+
+def wait_until(condition: Callable[[], object]) -> None:
+    deadline = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < deadline, "it did not happen within 30 seconds"
+        time.sleep(0.05)
+
+
+def wait_for_search(db: Database[Document]) -> None:
+    """Wait until search has caught up with every write so far.
+
+    The indexes apply writes in order, so when they hold this marker they hold all before it.
+    """
+    marker, vector = uuid.uuid4().hex, [1.0, 1.0, 1.0]
+    db["memory"].insert_one({"user": marker, "embedding": vector})
+    by_user = {"index": "memory_text", "equals": {"path": "user", "value": marker}}
+    by_vector = {
+        "index": "memory_vector",
+        "path": "embedding",
+        "queryVector": vector,
+        "filter": {"user": marker},
+        "exact": True,
+        "limit": 1,
+    }
+    wait_until(lambda: list(db["memory"].aggregate([{"$search": by_user}])))
+    wait_until(lambda: list(db["memory"].aggregate([{"$vectorSearch": by_vector}])))
 
 
 @pytest.fixture

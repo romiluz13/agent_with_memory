@@ -2,15 +2,43 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any, Literal, assert_never
 
 from bson import ObjectId
+from langchain_core.embeddings import Embeddings
 from langchain_core.messages import AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from pymongo import ASCENDING, DESCENDING
 from pymongo.collection import Collection
 
-NEWEST_FACTS = 10
+from agent_with_memory.search import Search, Searched
+
+# Recall gives this many of the newest, and as many again that search finds.
+FACTS = 10
+EVENTS = 5
+
+Mode = Literal["none", "log", "facts"]
+
+
+@dataclass(frozen=True)
+class Seen:
+    """A memory that was sent with a message, and why: its place among the newest or the found."""
+
+    id: str
+    newest: int | None
+    found: int | None
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """What recall chose for one message, in the order it was sent. It holds no text.
+
+    `search` tells "nothing matched" from "search was not available".
+    """
+
+    mode: Mode
+    search: Searched
+    memories: tuple[Seen, ...]
 
 
 @dataclass(frozen=True)
@@ -22,6 +50,7 @@ class Event:
     text: str
     time: datetime
     extraction_failed: bool
+    receipt: Receipt | None  # None for a reply, and for a message that recall has not reached.
 
 
 @dataclass(frozen=True)
@@ -64,12 +93,30 @@ class NewFact:
 class Memory:
     """Everything stored about a user, in one collection of events and facts.
 
-    All queries live here, and each one names its user.
+    Every query starts here, and each one names its user.
+
+    `embeddings` decides how recall finds old memories. By default it searches for the words of the
+    message. The name of a Voyage AI model, such as "voyage-4", adds search by meaning, with vectors
+    that MongoDB makes. A LangChain embeddings object adds the same, with vectors made here.
     """
 
-    def __init__(self, collection: Collection[dict[str, Any]]) -> None:
+    def __init__(
+        self, collection: Collection[dict[str, Any]], embeddings: Embeddings | str | None = None
+    ) -> None:
         in_utc = collection.codec_options.with_options(tz_aware=True)
         self._collection = collection.with_options(codec_options=in_utc)
+        self._search = Search(self._collection, embeddings)
+
+    def create_indexes(self, timeout: float = 120) -> None:
+        """Create the indexes that are missing, and wait up to `timeout` seconds for them.
+
+        Call it once when you deploy, not in every process. Memory works without it, but then recall
+        gives only the newest memories, and slows down as the collection grows.
+        """
+        newest_first = [("current_since", DESCENDING), ("_id", DESCENDING)]
+        self._collection.create_index(["user", "kind", "current", *newest_first])
+        self._collection.create_index("changes.replaced_by")
+        self._search.create_indexes(timeout)
 
     def config(self, user: str, conversation: str) -> RunnableConfig:
         """The config to call the agent with. It names the thread, so never build one by hand."""
@@ -91,17 +138,17 @@ class Memory:
 
     def remember(self, user: str, conversation: str, message: AnyMessage) -> None:
         """Store a message as an event."""
-        self._collection.insert_one(
-            {
-                "_id": message.id,
-                "kind": "event",
-                "user": user,
-                "conversation": conversation,
-                "role": "user" if isinstance(message, HumanMessage) else "assistant",
-                "text": message.text,
-                "time": datetime.now(UTC),
-            }
-        )
+        event = {
+            "_id": message.id,
+            "kind": "event",
+            "user": user,
+            "conversation": conversation,
+            "role": "user" if isinstance(message, HumanMessage) else "assistant",
+            "text": message.text,
+            "time": datetime.now(UTC),
+        }
+        self._search.add_vectors([event])
+        self._collection.insert_one(event)
 
     def remember_facts(self, user: str, source: str, facts: Sequence[NewFact]) -> None:
         """Store facts found in the event `source`, which must be this user's own.
@@ -109,9 +156,7 @@ class Memory:
         `replaces` is only a proposal. Of the facts it names, those that are this user's, current
         and said earlier are replaced. The others stay as they are.
         """
-        event = self._collection.find_one({"_id": source, "kind": "event", "user": user})
-        if event is None:
-            raise ValueError(f"User {user!r} has no message {source!r}.")
+        event = self._own_event(user, source)
         if not facts:
             return
         now = datetime.now(UTC)
@@ -129,6 +174,7 @@ class Memory:
             }
             for fact in facts
         ]
+        self._search.add_vectors(documents)
         # Stored before the old facts are closed, so that a crash in between loses nothing.
         self._collection.insert_many(documents)
         for fact, document in zip(facts, documents, strict=True):
@@ -166,18 +212,59 @@ class Memory:
             {"_id": source, "kind": "event", "user": user}, {"$set": {"extraction_failed": True}}
         )
 
-    def recall(self, user: str) -> list[Fact]:
-        """The facts to send with a turn: the ones that became current last."""
-        return self.current_facts(user, limit=NEWEST_FACTS)
+    def recall(self, user: str, source: str, mode: Mode = "facts") -> list[Fact | Event]:
+        """Choose the memories to send with the user's message `source`, and store the receipt.
 
-    def current_facts(self, user: str, limit: int = 0) -> list[Fact]:
-        """The user's current facts, the last to become current first. All of them without a limit.
-
-        Reads the collection and not a search index, so a new fact is there at once.
+        "facts" gives the user's current facts, "log" gives messages from their other conversations,
+        and "none" gives nothing. The newest come first, then what search finds for the message.
+        The newest are read from the collection, because the search indexes lag behind it.
         """
-        found = self._collection.find({"kind": "fact", "user": user, "current": True})
-        newest = found.sort([("current_since", DESCENDING), ("_id", DESCENDING)]).limit(limit)
-        return [_fact(document) for document in newest]
+        event = self._own_event(user, source)
+        newest: list[dict[str, Any]] = []
+        found: list[dict[str, Any]] = []
+        searched: Searched = "unused"
+        match mode:
+            case "facts":
+                facts = _current_facts(user)
+                newest = self._newest(facts, "current_since", FACTS)
+                found, searched = self._search.find(event["text"], facts, FACTS)
+            case "log":
+                elsewhere = {"$ne": event["conversation"]}
+                events = {"kind": "event", "user": user, "conversation": elsewhere}
+                with_text = {"text": {"$regex": r"\S"}}  # A picture alone has none.
+                newest = self._newest(events | with_text, "time", EVENTS)
+                found, searched = self._search.find(event["text"], events, EVENTS)
+            case "none":
+                pass
+            case _:
+                assert_never(mode)
+
+        newest_places = {document["_id"]: place for place, document in enumerate(newest, 1)}
+        found_places = {document["_id"]: place for place, document in enumerate(found, 1)}
+        chosen = {document["_id"]: document for document in [*newest, *found]}
+        seen = [
+            {"id": id, "newest": newest_places.get(id), "found": found_places.get(id)}
+            for id in chosen
+        ]
+        self._collection.update_one(
+            {"_id": source, "kind": "event", "user": user},
+            {"$set": {"receipt": {"mode": mode, "search": searched, "memories": seen}}},
+        )
+        return [_memory(document) for document in chosen.values()]
+
+    def recalled(self, user: str, source: str) -> list[Fact | Event]:
+        """The memories that recall chose for the message `source`, read back by its receipt.
+
+        A fact that was replaced since is still among them. One that no longer exists is not.
+        """
+        ids = [seen["id"] for seen in self._own_event(user, source)["receipt"]["memories"]]
+        found = self._collection.find({"_id": {"$in": ids}, "user": user}, {"embedding": 0})
+        documents = {document["_id"]: document for document in found}
+        return [_memory(documents[id]) for id in ids if id in documents]
+
+    def current_facts(self, user: str) -> list[Fact]:
+        """All the user's current facts, the last to become current first."""
+        return [_fact(fact) for fact in self._newest(_current_facts(user), "current_since")]
 
     def fact_history(self, user: str, fact_id: str) -> list[Fact]:
         """A fact and every fact behind it: those it replaced, those they replaced, and so on.
@@ -199,6 +286,7 @@ class Memory:
                         "as": "older",
                     }
                 },
+                {"$project": {"embedding": 0, "older.embedding": 0}},
             ]
         )
         history = [_fact(document) for fact in found for document in (fact, *fact["older"])]
@@ -206,17 +294,45 @@ class Memory:
 
     def events(self, user: str, conversation: str) -> list[Event]:
         """A conversation as it was said, oldest first."""
-        found = self._collection.find({"kind": "event", "user": user, "conversation": conversation})
-        return [
-            Event(
-                id=event["_id"],
-                role=event["role"],
-                text=event["text"],
-                time=event["time"],
-                extraction_failed=event.get("extraction_failed", False),
-            )
-            for event in found.sort("time", ASCENDING)
-        ]
+        found = self._collection.find(
+            {"kind": "event", "user": user, "conversation": conversation}, {"embedding": 0}
+        )
+        return [_event(document) for document in found.sort("time", ASCENDING)]
+
+    def _own_event(self, user: str, event_id: str) -> dict[str, Any]:
+        mine = {"_id": event_id, "kind": "event", "user": user}
+        event: dict[str, Any] | None = self._collection.find_one(mine)
+        if event is None:
+            raise ValueError(f"User {user!r} has no message {event_id!r}.")
+        return event
+
+    def _newest(self, where: dict[str, Any], field: str, limit: int = 0) -> list[dict[str, Any]]:
+        """The documents that are last by `field`, last first. All of them without a limit."""
+        found = self._collection.find(where, {"embedding": 0})
+        return list(found.sort([(field, DESCENDING), ("_id", DESCENDING)]).limit(limit))
+
+
+def _current_facts(user: str) -> dict[str, Any]:
+    return {"kind": "fact", "user": user, "current": True}
+
+
+def _memory(document: dict[str, Any]) -> Fact | Event:
+    return _fact(document) if document["kind"] == "fact" else _event(document)
+
+
+def _event(document: dict[str, Any]) -> Event:
+    receipt = document.get("receipt")
+    if receipt:
+        memories = tuple(Seen(**seen) for seen in receipt["memories"])
+        receipt = Receipt(receipt["mode"], receipt["search"], memories)
+    return Event(
+        id=document["_id"],
+        role=document["role"],
+        text=document["text"],
+        time=document["time"],
+        extraction_failed=document.get("extraction_failed", False),
+        receipt=receipt,
+    )
 
 
 def _fact(document: dict[str, Any]) -> Fact:

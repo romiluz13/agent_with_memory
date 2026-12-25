@@ -38,13 +38,49 @@ agent.invoke({"messages": [HumanMessage("I live in Paris.")]}, memory.config("al
 agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config("alice", "second"))
 ```
 
-The second request carries the fact and the time it was said. Each request gets the 10 facts that became current last. `current_facts` holds all of the user's current facts, so the extractor can replace an older one too. Send one user message per call: for now, only the last one is remembered.
+The second request carries the fact and the time it was said. `current_facts` holds all of the user's current facts, so the extractor can replace an older one too. Send one user message per call: for now, only the last one is remembered.
 
 Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it.
 
 Put `MemoryMiddleware` first in the middleware list. Otherwise a message that another middleware adds can be taken for the user's.
 
 `ainvoke` and `astream` work too, and do not block the event loop.
+
+## Find old memories
+
+Each request gets the 10 facts that became current last, and up to 10 more that search finds for the message. Search needs indexes, which you create once:
+
+```python
+memory.create_indexes()  # waits until they are ready
+```
+
+Without them the agent still works, but only the newest facts are recalled, and a warning in the log says so. If search fails, the turn goes on with what is left. A fact that was just replaced is never recalled, although the indexes lag a little behind.
+
+The second argument of `Memory` decides how search works:
+
+| | Finds | Needs |
+| --- | --- | --- |
+| `Memory(collection)` | the same words | nothing more |
+| `Memory(collection, "voyage-4")` | also the same meaning. MongoDB makes the vectors. | Atlas. On your own MongoDB this is a [preview](https://www.mongodb.com/docs/search/self-managed/current/installation/docker/). It needs a Voyage AI key and the image `mongodb/mongodb-atlas-local:preview`, which this repository does not use. |
+| `Memory(collection, embeddings)` | also the same meaning. Your LangChain embeddings object makes the vectors. | whatever that object needs |
+
+Words are the default because they need no key. For "What can I cook tonight?" to find "Allergic to shellfish", you need one of the other two. The second has not been run yet: without a key we could only check the index and the query that are sent.
+
+An embeddings object gives a vector only to what is stored from then on. Older memories are still found by their words. If you change the model later, start a new collection.
+
+Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It creates two search indexes at most, and a free Atlas cluster allows three.
+
+## See what was recalled
+
+Each user message keeps a receipt of the memories that were sent with it, stored before the model is called:
+
+```python
+asked, reply = memory.events("alice", "second")
+asked.receipt.memories  # the id of each, and its place among the newest and in the search results
+asked.receipt.search  # "text" here: which search answered, or "unavailable"
+```
+
+`MemoryMiddleware(memory, extractor, mode="log")` sends messages from the user's other conversations instead of facts: the 5 newest, and up to 5 more that search finds. A message without text is left out, and one of more than 2,000 characters is shortened and says so. `mode="none"` sends nothing. Messages and facts are stored in every mode, so you can compare them.
 
 ## When a fact changes
 
@@ -53,7 +89,7 @@ A new fact names the facts it replaces. They are no longer recalled, but they ar
 ```python
 agent.invoke({"messages": [HumanMessage("I live in Rome.")]}, memory.config("alice", "third"))
 
-[rome] = memory.recall("alice")
+[rome] = memory.current_facts("alice")
 rome, paris = memory.fact_history("alice", rome.id)
 paris.time  # when Alice said it
 paris.changes  # when it was replaced, and by which fact

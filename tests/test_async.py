@@ -5,9 +5,10 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
-from conftest import MONGODB_URI, Chat, Document, scripted_extractor
+from conftest import LOOK_UP, MONGODB_URI, Chat, Document, ask_first, scripted_extractor, weather
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.mongodb import MongoDBSaver
+from langgraph.types import Command
 from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.monitoring import CommandListener
@@ -72,3 +73,23 @@ async def test_async_callers_get_memory_without_blocking_the_event_loop(
             ("user", "Where should I eat?"),
             ("assistant", "Try the bistro."),
         ]
+
+
+async def test_a_resumed_turn_reads_its_memories_without_blocking_the_event_loop(
+    db: Database[Document],
+) -> None:
+    mongodb = ThreadRecorder()
+    with MongoClient[Document](MONGODB_URI, event_listeners=[mongodb]) as client:
+        chat = Chat(Memory(client[db.name]["memory"]), MongoDBSaver(client, db.name))
+        await ainvoke(chat, "I live in Paris.", "first")
+        chat.use(replies=[LOOK_UP, "Rain."], tools=[weather], others=[ask_first()])
+        await ainvoke(chat, "Is it raining?", "second")
+        mongodb.threads.clear()
+
+        decision = Command[Any](resume={"decisions": [{"type": "approve"}]})
+        await chat.agent.ainvoke(decision, chat.memory.config("alice", "second"))
+
+        before, after = chat.model.requests
+        assert "Lives in Paris" in before[0].text
+        assert after[0] == before[0]
+        assert threading.get_ident() not in mongodb.threads
