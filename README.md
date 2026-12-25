@@ -133,7 +133,7 @@ for event in memory.events("alice", "fourth"):
 
 `extract` raises if it fails again. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
 
-A user's message without a reply has `event.answered_by` set to `None`. The LangGraph thread is only a cache of these events: if you delete it, or memory fails before a turn begins, the conversation goes on from the turns that have a reply, as plain text without tool calls.
+A user's message without a reply has `event.answered_by` set to `None`. The LangGraph thread is only a cache of these events: if you delete it, or memory fails before a turn begins, the conversation goes on from the turns that have a reply, as plain text without tool calls. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
 
 ## Develop
 

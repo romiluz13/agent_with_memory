@@ -66,6 +66,8 @@ One collection holds two kinds of document. An event is one message as it was sa
 
 ## Tests
 
+GitHub runs lint, types and all tests on Python 3.12 and 3.15 for each push to `main` or `v2` and each pull request (`.github/workflows/tests.yml`).
+
 There is one seam: a real `create_agent` with the middleware, on a real MongoDB, with a scripted model that keeps the requests it was sent (`tests/conftest.py`). Test what the model was sent, what `Memory` returns and what the raw database holds. When a test claims text is absent, first show that the same scan finds text that is there.
 
 The search indexes are built once and kept between runs. Call `wait_for_search(db)` before a test expects search to find something. A test about a lagging index checks afterwards that the index was still behind, and tries again if it was not.
