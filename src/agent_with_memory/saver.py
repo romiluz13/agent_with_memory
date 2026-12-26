@@ -46,7 +46,7 @@ class ForgettingSaver(MongoDBSaver):
         found = super().get_tuple(_stored(config))
         if (named := settings.get("checkpoint_id")) and not settings.get("checkpoint_ns"):
             newest = super().get_tuple(_newest(_stored(config)))
-            if newest and newest.checkpoint["id"] != named:
+            if newest is None or newest.checkpoint["id"] != named:
                 # Only noted, because this may be a call that just reads the old state.
                 settings[RUN] = replace(settings[RUN], from_earlier=True)
         return found and _given_back(found)

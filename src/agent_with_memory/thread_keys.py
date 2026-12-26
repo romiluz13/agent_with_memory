@@ -43,7 +43,8 @@ class ForgottenError(RuntimeError):
     """Something was forgotten since this turn began, so nothing more of the turn is stored."""
 
 
-@dataclass(frozen=True)
+# Each run is its own key in the middleware's cache, also if another began with the same.
+@dataclass(frozen=True, eq=False)
 class Run:
     """What one run of the graph began with."""
 

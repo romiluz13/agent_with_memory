@@ -36,11 +36,10 @@ class Turn:
         self._collection = collection
         self._search = search
         self._keys = keys
+        self.run = run
         self._user, self._conversation, self._key = run.user, run.conversation, run.key
         # Only events have a conversation. With the kind, a count could not be read from the index.
         self._here = {"user": run.user, "conversation": run.conversation}
-        self.forgotten = run.forgotten
-        self.run_began = run.began
 
     # Before the model is called
 
@@ -52,7 +51,7 @@ class Turn:
             self._new_event("user", message, now + timedelta(milliseconds=place))
             for place, message in enumerate(messages)
         ]
-        self._write(lambda: self._store_events(events, self.run_began))
+        self._write(lambda: self._store_events(events, self.run.began))
 
     def count_replies(self) -> int:
         """How many replies are stored in this conversation."""
@@ -83,7 +82,7 @@ class Turn:
         in_place = [
             reply
             for reply in replies
-            if reply["began"] <= self.run_began
+            if reply["began"] <= self.run.began
             and (reply["_id"] in apart_from or apart_from.isdisjoint(reply["answers"]))
         ]
         return list(turns.values()), len(in_place)

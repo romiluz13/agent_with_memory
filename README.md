@@ -74,6 +74,21 @@ An embeddings object gives a vector only to facts that are stored from then on. 
 
 Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It creates two search indexes at most, and a free Atlas cluster allows three.
 
+## Change memory, and Claude still answers
+
+Newer Claude models refuse a request if anything before their earlier thinking has changed, and memory changes things on purpose. The middleware builds each request so that it stays valid, whatever is recalled, restored or forgotten between turns:
+
+- Earlier turns are sent without their thinking. The current turn keeps its own, unchanged, through tool calls and through a pause for approval.
+- At most 40 messages of the history go before the current turn, beginning with one of the user's. A summary by `SummarizationMiddleware` stays. The current turn is always whole, so limit the length of a tool loop yourself.
+- After a turn of more than 40 messages, the next request holds of it what the user said and the final reply, without the tool calls between.
+- If something that stood before the current turn's thinking changes in the middle of the turn, for example because a summary is made or a fact that it was sent is deleted during a pause, the thinking from before the change is left out. What Claude thinks after it is sent. If such a summary takes in the user's own message, the facts are not sent for the rest of that turn.
+
+What it costs: Claude does not see its reasoning from earlier turns, and little is read from the prompt cache across turns. By Anthropic's [documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), the cache is written only at a breakpoint. Automatic caching, and LangChain's `AnthropicPromptCachingMiddleware`, put it on the last block of a request, and a turn's first request ends after the facts of that turn, which the next request does not hold there. So across turns only the system prompt and the tools are read from the cache, at any length of the conversation. Within a turn each request extends the one before, so the cache works. None of this was measured.
+
+Your part: keep the system prompt and the tools the same within a turn. Between turns they may change, which only costs the cache. Give instructions with `system_prompt`: a `SystemMessage` that you put in the thread is gone when the thread is made again. Do not use middleware that rewrites messages which were already sent, such as `ContextEditingMiddleware`. All this was checked on the requests that `langchain-anthropic` would send, not yet at Claude's API, and no other Claude integration was looked at.
+
+No LangGraph stream mode shows the recalled facts, though a reply may of course repeat one. Callbacks, traces and `astream_events` show what the model is sent, the facts included, so do not pass those on to a browser as they are.
+
 ## See what was recalled
 
 Each user message keeps a receipt of the facts that were sent with it, stored before the model is called:

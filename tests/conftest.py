@@ -14,8 +14,14 @@ from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddlewar
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
-from langchain_core.outputs import ChatResult
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.mongodb import MongoDBSaver
@@ -54,6 +60,23 @@ class ScriptedModel(GenericFakeChatModel):
     @property
     def last_request(self) -> str:
         return "\n".join(message.text for message in self.requests[-1])
+
+
+class ToolThenReply(ScriptedModel):
+    """Calls its one tool, then replies, for turns that run beside each other."""
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        self.requests.append(messages)
+        call = {"name": "look", "args": {}, "id": "1"}
+        looked = isinstance(messages[-1], ToolMessage)
+        reply = AIMessage("Done.") if looked else AIMessage("", tool_calls=[call])
+        return ChatResult(generations=[ChatGeneration(message=reply)])
 
 
 @tool
@@ -162,6 +185,7 @@ class Chat:
         replies: Iterable[AIMessage | str] = ("ok",) * 9,
         tools: Sequence[BaseTool] = (),
         others: Sequence[AgentMiddleware[Any, Any, Any]] = (),
+        system_prompt: str | None = None,
     ) -> None:
         self.model = ScriptedModel(messages=iter(replies))
         self.agent = create_agent(
@@ -169,6 +193,7 @@ class Chat:
             tools,
             middleware=[MemoryMiddleware(self.memory, extractor), *others],
             checkpointer=self.saver,
+            system_prompt=system_prompt,
         )
 
     def say(
