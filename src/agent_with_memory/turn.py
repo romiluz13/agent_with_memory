@@ -6,11 +6,12 @@ from datetime import UTC, datetime, timedelta
 
 from bson import ObjectId
 from langchain_core.messages import AnyMessage
+from pymongo import ASCENDING
 from pymongo.collection import Collection
 from pymongo.errors import DuplicateKeyError
 
-from agent_with_memory.documents import Document, Event, Fact, NewFact, to_fact
-from agent_with_memory.queries import closed_by, current, events_of, newest, own_event
+from agent_with_memory.documents import Document, Event, Fact, NewFact, to_event, to_fact
+from agent_with_memory.queries import closed_by, current, newest, own_event
 from agent_with_memory.search import Search
 from agent_with_memory.thread_keys import Run, ThreadKeys
 from agent_with_memory.time_limits import patience
@@ -36,35 +37,56 @@ class Turn:
         self._search = search
         self._keys = keys
         self._user, self._conversation, self._key = run.user, run.conversation, run.key
+        # Only events have a conversation. With the kind, a count could not be read from the index.
+        self._here = {"user": run.user, "conversation": run.conversation}
         self.forgotten = run.forgotten
+        self.run_began = run.began
 
     # Before the model is called
 
     def remember(self, *messages: AnyMessage) -> None:
-        """Store what the user said. A message that is already stored stays as it is."""
+        """Store what the user said. Of a message that is already stored only `began` changes."""
         now = datetime.now(UTC)
         # A moment apart, so that a message can correct the one before it.
         events = [
             self._new_event("user", message, now + timedelta(milliseconds=place))
             for place, message in enumerate(messages)
         ]
-        self._write(lambda: self._store_events(events))
+        self._write(lambda: self._store_events(events, self.run_began))
 
-    def completed_turns(self, apart_from: Sequence[str] = ()) -> list[Event]:
-        """The user's messages that have a reply, each turn followed by it, in order of the replies.
+    def count_replies(self) -> int:
+        """How many replies are stored in this conversation."""
+        return self._collection.count_documents({**self._here, "role": "assistant"})
 
-        A turn with a message from `apart_from` goes without that message, or altogether if it had
-        no other. A message whose reply was forgotten is left out too, because it may say again what
-        was forgotten, and because questions without answers confuse a model.
+    def completed_turns(self, apart_from: frozenset[str]) -> tuple[list[Event], int]:
+        """The turns that have a reply, in the order in which they began, and how many replies.
+
+        Two turns at once may answer the same message. It stands before the first of the replies.
+        `apart_from` holds the messages that are sent now. A turn goes without those of them that it
+        had, and without those that were forgotten, and it is left out if it had no other. A message
+        whose reply was forgotten is left out too, because it may say again what was forgotten, and
+        because questions without answers confuse a model.
+
+        The thread is right if it was made from every reply. So a reply counts although all its
+        messages were forgotten: it will never be in a thread. It does not count if one of its
+        messages is sent again, or if its turn began after this one, because the message or the turn
+        is not in its place then. The next turn finds the count too low and puts that right.
         """
-        events = events_of(self._collection, self._user, self._conversation)
-        asked: dict[str, list[Event]] = {}
-        for event in events:
-            if event.answered_by and event.id not in apart_from:
-                asked.setdefault(event.answered_by, []).append(event)
-        return [
-            event for reply in events if reply.id in asked for event in (*asked[reply.id], reply)
+        in_order = [("began", ASCENDING), ("time", ASCENDING)]
+        events = {event["_id"]: event for event in self._collection.find(self._here).sort(in_order)}
+        replies = [event for event in events.values() if event["role"] == "assistant"]
+        turns: dict[str, Event] = {}
+        for reply in replies:
+            asked = [id for id in reply["answers"] if id in events and id not in apart_from]
+            for id in [*asked, reply["_id"]] if asked else []:
+                turns.setdefault(id, to_event(events[id]))
+        in_place = [
+            reply
+            for reply in replies
+            if reply["began"] <= self.run_began
+            and (reply["_id"] in apart_from or apart_from.isdisjoint(reply["answers"]))
         ]
+        return list(turns.values()), len(in_place)
 
     def recall(self, asked: Sequence[str]) -> list[Fact]:
         """Choose the facts for the user's messages `asked`, and store the receipt on the last.
@@ -87,7 +109,7 @@ class Turn:
         self._write(lambda: self._update(asked[-1], {"receipt": receipt}))
         return [to_fact(document) for document in chosen.values()]
 
-    # At each call of the model
+    # At each call of the model or a tool
 
     def recalled(self, message_id: str) -> list[Fact]:
         """The facts that recall chose for this message, read back by its receipt.
@@ -99,6 +121,15 @@ class Turn:
         found = self._collection.find(stored, {"embedding": 0})
         facts = {document["_id"]: to_fact(document) for document in found}
         return [facts[id] for id in ids if id in facts]
+
+    def refuse_if_older(self, began: datetime) -> None:
+        """Raise if the user has said something in this conversation after the turn began."""
+        newer = {**self._here, "role": "user", "began": {"$gt": began}}
+        if self._collection.find_one(newer):
+            raise ValueError(
+                "The user has said something since this turn began, so the tool that waited for "
+                "approval did not run. If they still want it, send the message again."
+            )
 
     @patience()
     def note_added(self, message_id: str, added: Sequence[str]) -> None:
@@ -112,14 +143,17 @@ class Turn:
 
     # After the reply
 
-    def remember_reply(self, reply: AnyMessage, asked: Sequence[str]) -> None:
-        """Store the reply to the user's messages `asked`. This completes the turn."""
+    def remember_reply(self, reply: AnyMessage, asked: Sequence[str], began: datetime) -> None:
+        """Store the reply to the user's messages `asked`. This completes the turn.
+
+        `began` is when the turn did, also if it was paused since and this is a later run.
+        """
         event = self._new_event("assistant", reply, datetime.now(UTC))
         # Two turns at once may answer the same message, and `answered_by` keeps only the last.
         event["answers"] = [*asked]
 
         def store() -> None:
-            self._store_events([event])
+            self._store_events([event], began)
             for message_id in asked:
                 self._update(message_id, {"answered_by": reply.id})
 
@@ -235,12 +269,14 @@ class Turn:
             "time": time,
         }
 
-    def _store_events(self, events: Sequence[Document]) -> None:
+    def _store_events(self, events: Sequence[Document], began: datetime) -> None:
         for event in events:
             # The id comes from the caller, so finding it is not enough: all of this must match.
             said = {field: event[field] for field in SAID}
             with suppress(DuplicateKeyError):
-                self._collection.update_one(said, {"$setOnInsert": event}, upsert=True)
+                # The last try counts, also if one that began earlier stores the message later.
+                stored = {"$setOnInsert": event, "$max": {"began": began}}
+                self._collection.update_one(said, stored, upsert=True)
                 continue
             raise ValueError(
                 f"The message id {event['_id']!r} is already taken by something else. "

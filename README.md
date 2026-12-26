@@ -180,7 +180,56 @@ for event in memory.events("alice", "fourth"):
 
 `extract` raises if it fails again. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
 
-A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, so do not send that message again as a failed one. The LangGraph thread is only a cache of these events: if you delete it, or memory fails before a turn begins, the conversation goes on from the turns that have a reply, as plain text without tool calls. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
+A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, so do not send that message again as a failed one. The LangGraph thread is only a cache of these events: if you delete it, if memory fails before a turn begins, or if two turns ran at once, the conversation goes on from the turns that have a reply, as plain text without tool calls. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
+
+## When a user does not wait
+
+A second message may come while the first is still being answered, on the same server or on another. Nothing is locked, and the first turn is not cancelled. Both get an answer and both are stored. The next request holds both, in the order in which the turns began: "Book Paris", then "No, Rome" ends with Rome, whichever answer came last.
+
+If a tool call waits for approval and the user has said something since, the tool does not run. Always answer by the id of what waits:
+
+```python
+from langchain.agents.middleware import HumanInTheLoopMiddleware
+from langgraph.types import Command
+
+
+def book(city: str) -> str:
+    """Book a trip."""
+    return f"{city} is booked."
+
+
+agent = create_agent(
+    model,
+    tools=[book],
+    middleware=[remembering, HumanInTheLoopMiddleware({"book": True})],
+    checkpointer=memory.saver(),
+)
+trip = memory.config("alice", "trip")
+result = agent.invoke({"messages": [HumanMessage("Book Paris.")]}, trip, version="v2")
+[waiting] = result.interrupts  # Show it to the user, and keep `waiting.id` with it.
+
+approval = {"decisions": [{"type": "approve"}]}
+agent.invoke(Command(resume={waiting.id: approval}), trip)
+```
+
+- **Without an id, an approval can book the wrong thing.** LangGraph gives such an answer to the newest turn. If two turns wait, it approves the newer tool, whichever one the user saw.
+- **Take the button away as soon as it is clicked.** LangGraph runs the tool again if a second click comes while it still runs, with or without an id.
+- **Take it away as soon as a newer message is sent, too.** The older tool never runs then, but a late answer may do harm to the newer turn. If that turn still runs or has failed, LangGraph runs it again, with or without an id, and a tool that it runs at that moment runs twice.
+- In all other cases an answer that is too late raises a `ValueError`, or LangGraph ignores it without an error, because it names an id that waits no more.
+- A turn that waits leaves the conversation when a newer message is sent, with all that its tools have done. If it had booked Paris and waited to book a hotel, the agent does not know about Paris any more, and may book it again. Reject what waits first, and the turn gets its reply and stays.
+- A message that is refused, for example because its id is taken, ends a turn that waits too.
+
+What it costs:
+
+- Each turn counts the replies of its conversation, in an index that `create_indexes` makes. This took 3 ms for 5,000 replies.
+- After two turns at once, the next one makes the LangGraph thread again from the stored messages. The tool calls of earlier turns are gone from it, and a summary that `SummarizationMiddleware` had made is made again.
+
+What it does not do:
+
+- The second turn is not told that the first is still running. The model may be sent "No, Rome" without "Book Paris".
+- A tool that needs no approval still runs in the first turn.
+- If the later message's facts are saved first, "I live in Paris" cannot replace "I live in Rome", but both are current then, each with its date.
+- A conversation has no branches. A call with the config of an earlier checkpoint is refused with a `ValueError`, whether it brings a new message, to edit an older one for example, or a second approval. Nothing of it is stored. Call without the checkpoint id, or in a new conversation. You can still read earlier checkpoints.
 
 ## Develop
 

@@ -7,12 +7,12 @@ from typing import Any, Literal
 from langchain_core.embeddings import Embeddings
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.mongodb import MongoDBSaver
-from pymongo import DESCENDING, ReadPreference
+from pymongo import ASCENDING, DESCENDING, ReadPreference
 from pymongo.collection import Collection
 
-from agent_with_memory.documents import Event, Fact, to_fact
+from agent_with_memory.documents import Event, Fact, to_event, to_fact
 from agent_with_memory.forgetting import Forgetting, Forgotten, Preview
-from agent_with_memory.queries import current, events_of, newest, own_event
+from agent_with_memory.queries import current, newest, own_event
 from agent_with_memory.saver import ForgettingSaver
 from agent_with_memory.search import Search
 from agent_with_memory.thread_ids import make_thread_id
@@ -51,7 +51,7 @@ class Memory:
         self._collection.create_index(["user", "kind", "current", *newest_first])
         self._collection.create_index("changes.replaced_by")
         self._collection.create_index("source")
-        self._collection.create_index(["user", "conversation", "time"])
+        self._collection.create_index(["user", "conversation", "role", "time", "began"])
         self._search.create_indexes(timeout)
 
     def config(self, user: str, conversation: str) -> RunnableConfig:
@@ -114,7 +114,8 @@ class Memory:
 
     def events(self, user: str, conversation: str) -> list[Event]:
         """A conversation as it was said, oldest first."""
-        return events_of(self._collection, user, conversation)
+        said = {"kind": "event", "user": user, "conversation": conversation}
+        return [to_event(event) for event in self._collection.find(said).sort("time", ASCENDING)]
 
     def preview(self, user: str, fact_id: str) -> Preview:
         """What `forget` would delete with this fact, and what would change. It changes nothing."""
@@ -150,6 +151,8 @@ class Memory:
         """
         run = config["configurable"].get(RUN)
         if isinstance(run, Run) and run.memory == self._collection.full_name:
+            # The saver refuses this too, but often only when the model or a tool has run.
+            run.refuse_branch()
             return Turn(self._collection, self._search, self._keys, run)
         raise ValueError(
             "This agent does not use the saver of its Memory, so nothing could be forgotten. "

@@ -5,10 +5,10 @@ Only `closed_by` does not. It is a part of queries that do.
 
 from collections.abc import Sequence
 
-from pymongo import ASCENDING, DESCENDING
+from pymongo import DESCENDING
 from pymongo.collection import Collection
 
-from agent_with_memory.documents import Document, Event, to_event
+from agent_with_memory.documents import Document
 
 
 def current(user: str) -> Document:
@@ -29,12 +29,6 @@ def newest(
     """The documents that are last by `field`, last first. All of them without a limit."""
     found = collection.find(where, {"embedding": 0})
     return list(found.sort([(field, DESCENDING), ("_id", DESCENDING)]).limit(limit))
-
-
-def events_of(collection: Collection[Document], user: str, conversation: str) -> list[Event]:
-    """A conversation as it was said, oldest first."""
-    found = collection.find({"kind": "event", "user": user, "conversation": conversation})
-    return [to_event(document) for document in found.sort("time", ASCENDING)]
 
 
 def own_event(collection: Collection[Document], user: str, event_id: str) -> Document:

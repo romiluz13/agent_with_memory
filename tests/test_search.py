@@ -3,7 +3,6 @@
 import logging
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any
 from uuid import uuid4
@@ -16,6 +15,7 @@ from conftest import (
     Document,
     Meanings,
     down,
+    profiled,
     turn_of,
     wait_for_search,
     wait_until,
@@ -212,18 +212,6 @@ def test_recall_is_only_for_a_message_of_its_user(chat: Chat) -> None:
         turn_of(chat.memory, "bob").recall([said.id])
 
     assert chat.memory.events("alice", "first")[0] == said
-
-
-@contextmanager
-def profiled(db: Database[Document]) -> Iterator[list[Document]]:
-    """What MongoDB did for each operation in the block: its plan, and how much it read."""
-    operations: list[Document] = []
-    db.command("profile", 2)
-    try:
-        yield operations
-    finally:
-        db.command("profile", 0)
-        operations.extend(db["system.profile"].find({"ns": f"{db.name}.memory"}))
 
 
 def test_the_newest_facts_are_read_through_an_index(chat: Chat, db: Database[Document]) -> None:

@@ -320,7 +320,7 @@ def test_after_a_turn_that_could_not_begin_the_conversation_goes_on_from_the_com
 
     chat.use(**asks)
     if then == "approved":
-        with pytest.raises(ValueError, match="Send the message again"):
+        with pytest.raises(ValueError, match="no turn to go on with"):
             approve(chat, "first")
         assert chat.model.requests == []
     message = {"resent": home, "retyped": HumanMessage(home.text)}.get(then, HumanMessage("Bye"))
@@ -345,7 +345,7 @@ def test_a_refused_message_ends_a_paused_turn(chat: Chat) -> None:
     with pytest.raises(ValueError, match="already taken"):
         chat.say(HumanMessage("Mine", id="hers"))
 
-    with pytest.raises(ValueError, match="Send the message again"):
+    with pytest.raises(ValueError, match="no turn to go on with"):
         approve(chat, "first")
     chat.say("Bye")
 
@@ -405,7 +405,7 @@ def test_an_error_is_raised_also_if_other_middleware_ends_the_turn(
     broken.use(others=[Ends()])
     with pytest.raises(ConnectionError, match="recall is down"):
         broken.say("Hello again")
-    with pytest.raises(ValueError, match="Send the message again"):
+    with pytest.raises(ValueError, match="no turn to go on with"):
         approve(broken, "first")
 
     assert "Hello again" in said(chat)
@@ -433,7 +433,7 @@ def test_a_turn_that_crashed_after_its_reply_was_stored_can_be_tried_again(chat:
         raise KeyboardInterrupt
 
     hello = HumanMessage("Hello")
-    chat.use(killed, ["LOST"])
+    chat.use(killed, ["Hey."])
     with pytest.raises(KeyboardInterrupt):
         chat.say(hello)
     assert chat.memory.events("alice", "first")[0].extraction_failed, "it is marked beforehand"
@@ -442,9 +442,8 @@ def test_a_turn_that_crashed_after_its_reply_was_stored_can_be_tried_again(chat:
     chat.say(hello)
     assert request(chat) == ["Hello"]
 
-    delete_thread(chat)
     chat.say("Bye")
-    assert request(chat) == ["Hello", "Hi.", "Bye"]
+    assert request(chat) == ["Hello", "Hey.", "Hi.", "Bye"], "both answers were given"
 
 
 # A thread is a cache

@@ -5,6 +5,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -220,6 +221,18 @@ def approve(chat: Chat, conversation: str) -> None:
     """Let alice's paused turn go on."""
     decision = Command[Any](resume={"decisions": [{"type": "approve"}]})
     chat.agent.invoke(decision, chat.memory.config("alice", conversation))
+
+
+@contextmanager
+def profiled(db: Database[Document], collection: str = "memory") -> Iterator[list[Document]]:
+    """What MongoDB did for each operation in the block: its plan, and how much it read."""
+    operations: list[Document] = []
+    db.command("profile", 2)
+    try:
+        yield operations
+    finally:
+        db.command("profile", 0)
+        operations.extend(db["system.profile"].find({"ns": f"{db.name}.{collection}"}))
 
 
 def wait_until(condition: Callable[[], object]) -> None:

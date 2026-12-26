@@ -10,6 +10,7 @@ from pkgutil import iter_modules
 from typing import Any, get_args, get_type_hints
 
 from conftest import MONGODB_URI, Document, ScriptedModel
+from langchain_core.messages import AIMessage
 from pymongo.database import Database
 
 import agent_with_memory
@@ -22,7 +23,8 @@ URI = "mongodb://127.0.0.1:27017/?directConnection=true"
 def test_the_readme_code_runs_as_written(db: Database[Document]) -> None:
     code = "".join(re.findall(r"```python\n(.*?)```", README.read_text(), re.DOTALL))
     assert URI in code and '"my_app"' in code, "the code would use a real database"
-    model = ScriptedModel(messages=iter(["ok"] * 9))
+    book = AIMessage("", tool_calls=[{"name": "book", "args": {"city": "Paris"}, "id": "1"}])
+    model = ScriptedModel(messages=iter(["ok"] * 4 + [book, "ok"]))
     names: dict[str, Any] = {"model": model}
 
     exec(code.replace(URI, MONGODB_URI).replace('"my_app"', repr(db.name)), names)
@@ -34,6 +36,7 @@ def test_the_readme_code_runs_as_written(db: Database[Document]) -> None:
     rome, paris = names["rome"], names["paris"]
     assert (rome.text, paris.text) == ("I live in Rome.", "I live in Paris.")
     assert [change.replaced_by for change in paris.changes] == [rome.id, None]
+    assert model.requests[-1][-1].text == "Paris is booked."
 
 
 def test_the_readme_shows_every_public_method_of_memory_and_no_other() -> None:

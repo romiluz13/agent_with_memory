@@ -13,6 +13,7 @@ is often the saver, which asks for the key when a run begins.
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from itertools import batched
 
@@ -32,6 +33,12 @@ RUN = "agent_with_memory_run"
 BATCH = 1000
 
 
+NO_BRANCHES = (
+    "A conversation has no branches, so nothing goes on from an earlier checkpoint. Call the agent "
+    "without the checkpoint id, or in a new conversation."
+)
+
+
 class ForgottenError(RuntimeError):
     """Something was forgotten since this turn began, so nothing more of the turn is stored."""
 
@@ -45,6 +52,12 @@ class Run:
     conversation: str
     key: str
     forgotten: frozenset[str]  # The ids of the messages and replies that this user has deleted.
+    began: datetime  # By the clock of MongoDB, because those of two servers differ.
+    from_earlier: bool = False  # Whether the caller named a checkpoint that is not the newest.
+
+    def refuse_branch(self) -> None:
+        if self.from_earlier:
+            raise ValueError(NO_BRANCHES)
 
 
 class ThreadKeys:
@@ -63,21 +76,25 @@ class ThreadKeys:
 
         First deletes what a forget left behind, in case its process died.
         """
+        return str(self._begin(user)["key"])
+
+    def _begin(self, user: str) -> Document:
         while (document := self._document(user)) is None or "threads_left" in document:
             if document is None:
                 new = {"kind": "user", "key": str(ObjectId())}
                 self._collection.update_one(_of(user), {"$setOnInsert": new}, upsert=True)
             else:
                 self.clear(user)
-        return str(document["key"])
+        return document
 
     def begin_run(self, thread_id: str | None) -> Run:
         user, conversation = owner(thread_id)
-        key = self.begin(user)
+        document = self._begin(user)
         # Read after the key. If there is a forget in between, the key is old and the run is void.
         markers = self._collection.find({"user": user, "kind": "forgotten"}, {"_id": 1})
         forgotten = frozenset(marker["_id"] for marker in markers)
-        return Run(self._collection.full_name, user, conversation, key, forgotten)
+        key, now = str(document["key"]), document["now"]
+        return Run(self._collection.full_name, user, conversation, key, forgotten, now)
 
     def is_current(self, run: Run) -> bool:
         document = self._document(run.user)
@@ -194,7 +211,8 @@ class ThreadKeys:
         )
 
     def _document(self, user: str) -> Document | None:
-        return self._collection.find_one(_of(user))
+        fields = {"key": 1, "threads_left": 1, "leaving": 1, "now": "$$NOW"}
+        return self._collection.find_one(_of(user), fields)
 
 
 def _of(user: str) -> Document:

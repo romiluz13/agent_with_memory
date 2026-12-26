@@ -1,6 +1,7 @@
 """The checkpointer that `memory.saver()` gives. `thread_keys.py` says why it is one of our own."""
 
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -11,9 +12,15 @@ from langgraph.checkpoint.base import (
     CheckpointTuple,
 )
 from langgraph.checkpoint.mongodb import MongoDBSaver
+from langgraph.checkpoint.serde.types import RESUME
 
 from agent_with_memory.thread_ids import make_thread_id, own_id, owner
 from agent_with_memory.thread_keys import CHECKPOINTS, RUN, WRITES, ThreadKeys
+
+NO_TURN = (
+    "There is no turn to go on with. It has its reply already, a newer message took its place, or "
+    "it could not begin. Send the message again only if it has no reply and still needs one."
+)
 
 
 class ForgettingSaver(MongoDBSaver):
@@ -37,6 +44,11 @@ class ForgettingSaver(MongoDBSaver):
         if run is None or make_thread_id(run.user, run.conversation) != thread_id:
             settings[RUN] = self._keys.begin_run(thread_id)
         found = super().get_tuple(_stored(config))
+        if (named := settings.get("checkpoint_id")) and not settings.get("checkpoint_ns"):
+            newest = super().get_tuple(_newest(_stored(config)))
+            if newest and newest.checkpoint["id"] != named:
+                # Only noted, because this may be a call that just reads the old state.
+                settings[RUN] = replace(settings[RUN], from_earlier=True)
         return found and _given_back(found)
 
     def list(self, config: RunnableConfig | None, **options: Any) -> Iterator[CheckpointTuple]:
@@ -51,6 +63,7 @@ class ForgettingSaver(MongoDBSaver):
         metadata: CheckpointMetadata,
         new_versions: ChannelVersions,
     ) -> RunnableConfig:
+        config["configurable"][RUN].refuse_branch()
         values = _without(checkpoint["channel_values"], config["configurable"][RUN].forgotten)
         kept: Checkpoint = {**checkpoint, "channel_values": values}
         saved = super().put(_stored(config), kept, metadata, new_versions)
@@ -64,6 +77,9 @@ class ForgettingSaver(MongoDBSaver):
         task_id: str,
         task_path: str = "",
     ) -> None:
+        config["configurable"][RUN].refuse_branch()
+        if any(channel == RESUME for channel, _ in writes):
+            self._refuse_if_complete(config)
         forgotten = config["configurable"][RUN].forgotten
         kept = [(channel, _without(value, forgotten)) for channel, value in writes]
         super().put_writes(_stored(config), kept, task_id, task_path)
@@ -75,6 +91,16 @@ class ForgettingSaver(MongoDBSaver):
     def _stored_id(self, thread_id: str) -> str:
         user, _ = owner(thread_id)
         return thread_id + self._keys.begin(user)
+
+    def _refuse_if_complete(self, config: RunnableConfig) -> None:
+        """An answer, such as an approval, came to a thread whose last turn already has its reply.
+
+        LangGraph would run nothing and say nothing, so no hook of the middleware could refuse it.
+        """
+        found = super().get_tuple(_stored(config))
+        # `asked` is the middleware's: the messages of the last turn, until their reply is stored.
+        if found and found.checkpoint["channel_values"].get("asked") == []:
+            raise ValueError(NO_TURN)
 
     def _take_back_if_forgotten(self, config: RunnableConfig) -> None:
         """After every write: the forget may have cleared the old threads before it."""
@@ -97,6 +123,10 @@ def _given_back(found: CheckpointTuple) -> CheckpointTuple:
 
 def _named(config: RunnableConfig, thread_id: str) -> RunnableConfig:
     return {**config, "configurable": {**config["configurable"], "thread_id": thread_id}}
+
+
+def _newest(config: RunnableConfig) -> RunnableConfig:
+    return {**config, "configurable": {**config["configurable"], "checkpoint_id": None}}
 
 
 def _without(value: Any, forgotten: frozenset[str]) -> Any:
