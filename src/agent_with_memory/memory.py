@@ -21,7 +21,7 @@ from agent_with_memory.documents import (
     to_fact,
 )
 from agent_with_memory.forgetting import Forgetting, Forgotten, Preview
-from agent_with_memory.queries import current, facts_by_id, newest, own_event
+from agent_with_memory.queries import closing, current, facts_by_id, newest, own_event
 from agent_with_memory.saver import ForgettingSaver
 from agent_with_memory.search import Search
 from agent_with_memory.thread_ids import make_thread_id
@@ -33,7 +33,7 @@ from agent_with_memory.turn import Turn
 class Memory:
     """Everything stored about a user, in one collection of events and facts.
 
-    What happens during a turn is not here: `MemoryMiddleware` does that, through a `Turn`.
+    What happens during a turn is not here: `UserMemoryMiddleware` does that, through a `Turn`.
 
     `embeddings` decides how recall finds old facts. By default it searches for the words of the
     message. The name of a Voyage AI model, such as "voyage-4", adds search by meaning, with vectors
@@ -103,11 +103,7 @@ class Memory:
         fact |= {"time": now, "current": True, "current_since": now, "changes": []}
 
         def store() -> None:
-            change = {"time": now, "replaced_by": fact["_id"]}
-            replaced = self._collection.update_one(
-                named,
-                {"$set": {"current": False}, "$push": {"changes": change}},
-            )
+            replaced = self._collection.update_one(named, closing(fact["_id"], now))
             if not replaced.matched_count:
                 raise ValueError(refusal)
             self._collection.insert_one(event)
@@ -230,7 +226,7 @@ class Memory:
         self._forgetting.forget_user(user)
 
     def _turn(self, config: RunnableConfig) -> Turn:
-        """For `MemoryMiddleware`: what the turn that runs with this config reads and stores.
+        """For `UserMemoryMiddleware`: what the turn that runs with this config reads and stores.
 
         `saver` has put the run in the config, with the thread key that it began with.
         """
@@ -247,7 +243,7 @@ class Memory:
         )
 
     def _turn_of(self, user: str, message_id: str) -> Turn:
-        """For `MemoryMiddleware.extract`: the same outside a run, for a message that is stored."""
+        """For `UserMemoryMiddleware.extract`: the same outside a run, for a stored message."""
         # First: it finishes a killed forget, and the message may go with that.
         self._keys.begin(user)
         conversation = own_event(self._collection, user, message_id)["conversation"]

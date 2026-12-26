@@ -35,6 +35,7 @@ addopts = "-ra"
 
 [dependency-groups]
 dev = [
+    "deepagents>=0.7.56",
     "langchain-anthropic>=1.9.3",
     "mypy>=2.5.0",
     "pytest>=9.2.0",

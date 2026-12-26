@@ -49,7 +49,7 @@ from langgraph.types import Command, Send
 from pydantic import SecretStr
 from pymongo.database import Database
 
-from agent_with_memory import Memory, MemoryMiddleware
+from agent_with_memory import Memory, UserMemoryMiddleware
 
 THINKING = ("thinking", "redacted_thinking")
 
@@ -451,7 +451,7 @@ def test_no_stream_mode_shows_a_recalled_fact(chat: Chat, sync: bool) -> None:
     agent = create_agent(
         model,
         [weather],
-        middleware=[MemoryMiddleware(chat.memory, scripted_extractor), ask_first()],
+        middleware=[UserMemoryMiddleware(chat.memory, scripted_extractor), ask_first()],
         checkpointer=chat.saver,
     )
     config = chat.memory.config("alice", "first")
@@ -577,7 +577,7 @@ def test_two_turns_of_one_run_each_get_their_own_facts(chat: Chat, db: Database[
 
     model = ToolThenReply(messages=iter([]), disable_streaming=True)
     agent = create_agent(
-        model, [look], middleware=[MemoryMiddleware(chat.memory, lambda *a, **k: [])]
+        model, [look], middleware=[UserMemoryMiddleware(chat.memory, lambda *a, **k: [])]
     )
     graph = StateGraph(MessagesState)
     graph.add_node("agent", agent)

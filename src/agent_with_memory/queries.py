@@ -4,6 +4,7 @@ Only `closed_by` does not. It is a part of queries that do.
 """
 
 from collections.abc import Sequence
+from datetime import datetime
 
 from pymongo import DESCENDING
 from pymongo.collection import Collection
@@ -29,6 +30,11 @@ def newest(
     """The documents that are last by `field`, last first. All of them without a limit."""
     found = collection.find(where, {"embedding": 0})
     return list(found.sort([(field, DESCENDING), ("_id", DESCENDING)]).limit(limit))
+
+
+def closing(by: str, time: datetime) -> Document:
+    """The update that closes a fact, because the fact `by` replaces it."""
+    return {"$set": {"current": False}, "$push": {"changes": {"time": time, "replaced_by": by}}}
 
 
 def facts_by_id(collection: Collection[Document], user: str, ids: Sequence[str]) -> dict[str, Fact]:

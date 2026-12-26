@@ -23,10 +23,10 @@ from agent_with_memory import (
     Fact,
     ForgottenError,
     Memory,
-    MemoryMiddleware,
     NewFact,
     Preview,
     PreviewChangedError,
+    UserMemoryMiddleware,
 )
 
 
@@ -124,9 +124,9 @@ def test_a_correction_belongs_to_no_conversation_and_is_never_sent_as_a_message(
     assert (event.answered_by, event.receipt, event.extraction_failed) == (None, None, False)
     assert chat.memory.events("bob", None) == []
     with pytest.raises(ValueError, match="correction"):
-        MemoryMiddleware(chat.memory, extractor).extract("alice", event.id)
+        UserMemoryMiddleware(chat.memory, extractor).extract("alice", event.id)
     with pytest.raises(ValueError, match="no message"):
-        MemoryMiddleware(chat.memory, extractor).extract("bob", event.id)
+        UserMemoryMiddleware(chat.memory, extractor).extract("bob", event.id)
 
     chat.use()
     for conversation in ("first", "new"):
@@ -194,7 +194,7 @@ def test_a_message_whose_fact_was_corrected_is_not_extracted_again(chat: Chat) -
         chat.memory.correct("alice", rome.id, "Lives in Parma")
         return [NewFact("Has a cat")]
 
-    MemoryMiddleware(chat.memory, extractor).extract("alice", rome.source)
+    UserMemoryMiddleware(chat.memory, extractor).extract("alice", rome.source)
 
     assert [fact.text for fact in chat.memory.current_facts("alice")] == ["Lives in Parma"]
 
@@ -249,7 +249,7 @@ def test_all_failed_extractions_of_a_user_are_listed_the_oldest_first(chat: Chat
 
     assert [event.text for event in failed] == ["I live in Rome.", "I have a cat."]
     for event in failed:
-        MemoryMiddleware(chat.memory, scripted_extractor).extract("alice", event.id)
+        UserMemoryMiddleware(chat.memory, scripted_extractor).extract("alice", event.id)
     assert chat.memory.failed_extractions("alice") == []
     assert len(chat.memory.current_facts("alice")) == 2
 
@@ -613,6 +613,23 @@ def test_a_fact_that_was_overtaken_does_not_come_back_when_what_replaced_it_is_d
     chat.memory.forget("alice", chat.memory.preview("alice", oslo.id), keep="all")
     assert chat.memory.current_facts("alice") == []
     assert readme_export(chat)("alice")["facts"] == []
+
+
+def test_who_has_taken_a_deleted_place_is_told_by_the_last_change(chat: Chat) -> None:
+    chat.say("I live in Paris.")
+    paris = the_fact(chat, "Lives in Paris")
+    chat.say("I live in Rome.")
+    rome = the_fact(chat, "Lives in Rome")
+    chat.memory.restore("alice", paris.id)
+    chat.say("I live in Bern.")
+    bern = the_fact(chat, "Lives in Bern")
+    chat.say("I live in Oslo.")
+    oslo = the_fact(chat, "Lives in Oslo")
+
+    chat.memory.forget("alice", chat.memory.preview("alice", bern.source), keep="all")
+
+    history = {fact.id: fact for fact in chat.memory.fact_history("alice", oslo.id)}
+    assert [change.replaced_by for change in history[paris.id].changes] == [rome.id, None, oslo.id]
 
 
 def test_what_a_restored_fact_had_replaced_comes_back_with_it_gone(chat: Chat) -> None:

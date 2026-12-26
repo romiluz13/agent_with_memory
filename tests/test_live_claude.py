@@ -16,7 +16,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from test_claude_requests import Claude, thinking
 
-from agent_with_memory import MemoryMiddleware
+from agent_with_memory import UserMemoryMiddleware
 
 
 class Sent(Claude):
@@ -52,7 +52,7 @@ def test_claude_accepts_every_request_of_a_conversation(chat: Chat) -> None:
         model,
         [weather],
         system_prompt="Answer in one short sentence.",
-        middleware=[MemoryMiddleware(chat.memory, scripted_extractor), claude],
+        middleware=[UserMemoryMiddleware(chat.memory, scripted_extractor), claude],
         checkpointer=chat.saver,
     )
     config = chat.memory.config("alice", "first")

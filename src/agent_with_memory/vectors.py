@@ -50,8 +50,8 @@ class MadeHere:
             return
         try:
             vectors = self._embeddings.embed_documents([fact["statement"] for fact in facts])
-        except Exception:
-            logger.exception("No embeddings, so only text search will find what is stored now")
+        except Exception as error:
+            _log(error, "No embeddings, so only text search will find what is stored now")
             return
         for fact, vector in zip(facts, vectors, strict=True):
             fact["embedding"] = _binary(vector)
@@ -59,10 +59,15 @@ class MadeHere:
     def query(self, text: str) -> Document | None:
         try:
             vector = self._embeddings.embed_query(text)
-        except Exception:
-            logger.exception("No embedding for the message, so this turn has only text search")
+        except Exception as error:
+            _log(error, "No embedding for the message, so this turn has only text search")
             return None
         return {"path": "embedding", "queryVector": _binary(vector)}
+
+
+def _log(error: Exception, what: str) -> None:
+    # Only the type, because a provider may repeat the user's words, and a log outlives a forget.
+    logger.error("%s (%s)", what, type(error).__name__)
 
 
 def _binary(vector: list[float]) -> Binary:

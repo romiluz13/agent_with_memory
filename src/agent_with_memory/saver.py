@@ -45,7 +45,7 @@ class ForgettingSaver(MongoDBSaver):
             settings[RUN] = self._keys.begin_run(thread_id)
         found = super().get_tuple(_stored(config))
         if (named := settings.get("checkpoint_id")) and not settings.get("checkpoint_ns"):
-            newest = super().get_tuple(_newest(_stored(config)))
+            newest = super().get_tuple(_with(_stored(config), checkpoint_id=None))
             if newest is None or newest.checkpoint["id"] != named:
                 # Only noted, because this may be a call that just reads the old state.
                 settings[RUN] = replace(settings[RUN], from_earlier=True)
@@ -53,7 +53,7 @@ class ForgettingSaver(MongoDBSaver):
 
     def list(self, config: RunnableConfig | None, **options: Any) -> Iterator[CheckpointTuple]:
         if config is not None:
-            config = _named(config, self._stored_id(config["configurable"]["thread_id"]))
+            config = _with(config, thread_id=self._stored_id(config["configurable"]["thread_id"]))
         return (_given_back(found) for found in super().list(config, **options))
 
     def put(
@@ -68,7 +68,7 @@ class ForgettingSaver(MongoDBSaver):
         kept: Checkpoint = {**checkpoint, "channel_values": values}
         saved = super().put(_stored(config), kept, metadata, new_versions)
         self._take_back_if_forgotten(config)
-        return _named(saved, config["configurable"]["thread_id"])
+        return _with(saved, thread_id=config["configurable"]["thread_id"])
 
     def put_writes(
         self,
@@ -111,22 +111,18 @@ class ForgettingSaver(MongoDBSaver):
 def _stored(config: RunnableConfig) -> RunnableConfig:
     """The config with the thread id under which MongoDB has the thread."""
     settings = config["configurable"]
-    return _named(config, settings["thread_id"] + settings[RUN].key)
+    return _with(config, thread_id=settings["thread_id"] + settings[RUN].key)
 
 
 def _given_back(found: CheckpointTuple) -> CheckpointTuple:
     """What was found, with the caller's thread id again."""
     thread_id = own_id(found.config["configurable"]["thread_id"])
-    parent = found.parent_config and _named(found.parent_config, thread_id)
-    return found._replace(config=_named(found.config, thread_id), parent_config=parent)
+    parent = found.parent_config and _with(found.parent_config, thread_id=thread_id)
+    return found._replace(config=_with(found.config, thread_id=thread_id), parent_config=parent)
 
 
-def _named(config: RunnableConfig, thread_id: str) -> RunnableConfig:
-    return {**config, "configurable": {**config["configurable"], "thread_id": thread_id}}
-
-
-def _newest(config: RunnableConfig) -> RunnableConfig:
-    return {**config, "configurable": {**config["configurable"], "checkpoint_id": None}}
+def _with(config: RunnableConfig, **settings: Any) -> RunnableConfig:
+    return {**config, "configurable": {**config["configurable"], **settings}}
 
 
 def _without(value: Any, forgotten: frozenset[str]) -> Any:

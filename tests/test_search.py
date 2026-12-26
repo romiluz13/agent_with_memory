@@ -31,6 +31,7 @@ from pymongo.monitoring import CommandListener
 from pymongo.server_api import ServerApi
 
 from agent_with_memory import Memory, NewFact, Receipt, Seen
+from agent_with_memory.vectors import MadeHere
 
 PICTURE = {"type": "image", "url": "https://example.com/cat.png"}
 
@@ -769,3 +770,27 @@ def test_a_picture_in_the_first_turn_does_not_skip_the_look(
 
     [warning] = caplog.records
     assert "create_indexes()" in warning.message
+
+
+class Echoes(Meanings):
+    """An embeddings provider whose error repeats what it was sent."""
+
+    def embed_query(self, text: str) -> list[float]:
+        raise ConnectionError(f"cannot embed {text}")
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise ConnectionError(f"cannot embed {texts}")
+
+
+@pytest.mark.parametrize("what", ["a fact", "a message"])
+def test_an_embeddings_error_is_logged_by_its_type_only(
+    what: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    vectors = MadeHere(Echoes())
+
+    if what == "a fact":
+        vectors.add_to([{"statement": "I am allergic to PEANUTS"}])
+    else:
+        assert vectors.query("I am allergic to PEANUTS") is None
+
+    assert "ConnectionError" in caplog.text and "PEANUTS" not in caplog.text

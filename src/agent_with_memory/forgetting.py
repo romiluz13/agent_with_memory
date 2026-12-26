@@ -165,16 +165,15 @@ class Forgetting:
         # forget that takes longer than they need for a message would begin again each time.
         self._keys.hold(user)
         now = self._what_goes(user, shown.id)
-        facts = _facts_that_go(now)
+        facts = {fact.id for fact in _going(now)}
         # No more messages either: one goes only for a fact that came from it, or if asked for.
-        if not facts <= _facts_that_go(shown):
+        if not facts <= {fact.id for fact in _going(shown)}:
             raise PreviewChangedError(self.preview(user, shown.id))
         messages = {message.id for message in now.messages}
         kept = {one.reply.id for one in now.replies if keep == "all" or one.reply.id in keep}
         replies = {one.reply.id for one in now.replies} - kept
         mine = {"user": user}
-        going = [*([now.fact] if now.fact else []), *now.replaced, *now.others]
-        for old, heir in self._left_behind(user, going):
+        for old, heir in self._left_behind(user, _going(now)):
             last = f"changes.{len(old['changes']) - 1}.replaced_by"
             again = {"$set": {"current": True}, "$pop": {"changes": 1}}
             self._collection.update_one(
@@ -227,9 +226,10 @@ def _was_sent(message: Document, facts: set[str]) -> bool:
     return not facts.isdisjoint(seen["id"] for seen in sent)
 
 
-def _facts_that_go(preview: Preview) -> set[str]:
-    facts = [preview.fact] if preview.fact else []
-    return {fact.id for fact in (*facts, *preview.replaced, *preview.others)}
+def _going(preview: Preview) -> list[Fact]:
+    """The facts that go."""
+    named = [preview.fact] if preview.fact else []
+    return [*named, *preview.replaced, *preview.others]
 
 
 def _ids(documents: Iterable[Document]) -> list[str]:

@@ -31,7 +31,7 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import ConnectionFailure, OperationFailure
 
-from agent_with_memory import Extractor, Fact, Memory, MemoryMiddleware, NewFact
+from agent_with_memory import Extractor, Fact, Memory, NewFact, UserMemoryMiddleware
 from agent_with_memory.turn import Turn
 
 MONGODB_URI = os.environ.get("MONGODB_URI", "mongodb://127.0.0.1:27017/?directConnection=true")
@@ -191,7 +191,7 @@ class Chat:
         self.agent = create_agent(
             self.model,
             tools,
-            middleware=[MemoryMiddleware(self.memory, extractor), *others],
+            middleware=[UserMemoryMiddleware(self.memory, extractor), *others],
             checkpointer=self.saver,
             system_prompt=system_prompt,
         )
@@ -232,7 +232,7 @@ class Chat:
 
 def extract(chat: Chat, message_id: str, *facts: NewFact, user: str = "alice") -> None:
     """Extract from a stored message again, and find these facts in it."""
-    MemoryMiddleware(chat.memory, lambda message, **context: facts).extract(user, message_id)
+    UserMemoryMiddleware(chat.memory, lambda message, **context: facts).extract(user, message_id)
 
 
 def turn_of(memory: Memory, user: str = "alice", conversation: str = "first") -> Turn:

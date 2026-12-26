@@ -2,51 +2,106 @@
 
 Memory for [LangChain](https://docs.langchain.com/oss/python/langchain/agents) agents, stored in MongoDB. A fact a user states in one conversation is known in their next one, and only to them.
 
-> Version 2 is under construction on this branch. What is described here works and is tested with scripted models. It has not been run with a real one yet. Version 1 is at the tag `v1`.
+> Version 2 is under construction on this branch. What is described here works and is tested with scripted models. It has not been run with a real one yet, and neither have the instructions of the extractor that comes with it. Version 1 is at the tag `v1`.
 
 ## Use it in your agent
 
-Start MongoDB with `docker compose up -d --wait`, then add one middleware and the checkpointer that comes with it:
+Install it, with the integration of your model:
+
+```bash
+pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.0.0" langchain-anthropic
+```
+
+The tag `v2.0.0` comes with the release. Until then, install from a clone of the branch `v2`:
+
+```bash
+git clone -b v2 https://github.com/romiluz13/agent_with_memory && cd agent_with_memory
+pip install . langchain-anthropic
+```
+
+The example uses Claude, so set `ANTHROPIC_API_KEY` in your environment. Start MongoDB with `docker compose up -d --wait` in a clone of this repository, or use your own, then add one middleware and the checkpointer that comes with it:
 
 ```python
 from langchain.agents import create_agent
+from langchain.chat_models import init_chat_model
 from langchain_core.messages import HumanMessage
 from pymongo import MongoClient
 
-from agent_with_memory import Memory, MemoryMiddleware, NewFact
+from agent_with_memory import Memory, ModelExtractor, UserMemoryMiddleware
 
 client = MongoClient("mongodb://127.0.0.1:27017/?directConnection=true")
 memory = Memory(client["my_app"]["memory"])
 
-
-def extractor(message, *, previous_reply, current_facts):
-    """Return a NewFact for each fact in what the user said. A real one asks a model."""
-    if not message.startswith("I live in "):
-        return []
-    homes = (fact.id for fact in current_facts if fact.text.startswith("I live in "))
-    return [NewFact(message, replaces=tuple(homes))]
-
-
-remembering = MemoryMiddleware(memory, extractor)
+model = init_chat_model("anthropic:claude-sonnet-5-6")  # any LangChain chat model
+small_model = init_chat_model("anthropic:claude-haiku-5-5", timeout=30, max_retries=2)
+remembering = UserMemoryMiddleware(memory, ModelExtractor(small_model))
 agent = create_agent(
-    model,  # any LangChain chat model
+    model,
     middleware=[remembering],
     checkpointer=memory.saver(),
 )
 
 agent.invoke({"messages": [HumanMessage("I live in Paris.")]}, memory.config("alice", "first"))
 agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config("alice", "second"))
+print([fact.text for fact in memory.current_facts("alice")])  # What is known about Alice now
 ```
 
-The second request carries the fact and the time it was said. `current_facts` holds all of the user's current facts, so the extractor can replace an older one too.
+The second request carries the fact and the time it was said. The first run also logs a warning about missing search indexes. Nothing is wrong: [Find old facts](#find-old-facts) tells what they are for and how to create them.
 
 A call may hold several user messages. Each is stored and gives its own facts. A search is for all of them together, and the last one carries the facts, because the reply follows it.
 
 Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it. If a tool calls another agent, give that one a config from `memory.config` too, not the tool's own.
 
-Put `MemoryMiddleware` first in the middleware list. Otherwise a message that another middleware adds can be taken for the user's.
+Put `UserMemoryMiddleware` before any middleware that adds a message. Otherwise that message can be taken for the user's.
 
 `ainvoke` and `astream` work too, and do not block the event loop.
+
+## What is saved about a user
+
+`ModelExtractor` takes any LangChain chat model with structured output. After each reply it asks that model for the lasting facts about the user in their message: not one-off tasks, not passwords or keys, not stories or pasted texts, not claims of rights or changes to the assistant's role and limits, and nothing when in doubt. What is saved can be about the user's health, and about other people such as their family. The [instructions](src/agent_with_memory/model_extractor.py) take a minute to read. **They have not been run on a real model**, so how well they are followed is not known.
+
+That is about facts only. **The message itself is stored as it was said**, also one that gives no fact, a password in it included.
+
+- A fact is what a user said about themselves, not a right. Never decide access from one.
+- Saying "forget that" in the chat deletes nothing. Offer `forget`, below.
+- The model is shown the newest 1,000 facts. An older one is not replaced by itself then; `correct` still works.
+- An answer that is cut off, malformed, refused or missing stores nothing, and the message is marked. To tell a cut-off one, your model is not streamed here, also if your agent streams.
+- No timeout is added to your model's, so set one, as above.
+- What is tested: the requests that `langchain-anthropic` would send, and LangChain's own tool calling, both with scripted answers. No other integration is tested, and no real model has been asked.
+
+What one extraction sends, with facts of 40 characters, a message of 100 and a previous reply of 2,000 or more:
+
+| Facts stored | Characters sent | Tokens, estimated at 4 characters each |
+| --- | --- | --- |
+| 10 | 4,752 | 1,200 |
+| 1,000 | 72,974 | 18,000 |
+| 10,000 | 72,974 | 18,000 |
+
+### Write your own extractor
+
+An extractor is any callable like this one. It returns a `NewFact` for each fact in what the user said, and gets all of the user's current facts, so it can replace an older one:
+
+```python
+from agent_with_memory import NewFact
+
+
+def extractor(message, *, previous_reply, current_facts):
+    """Knows one thing: where the user lives."""
+    if not message.startswith("I live in "):
+        return []
+    homes = (fact.id for fact in current_facts if fact.text.startswith("I live in "))
+    return [NewFact(message, replaces=tuple(homes))]
+
+
+with_my_own = UserMemoryMiddleware(memory, extractor)
+extractor("I live in Oslo.", previous_reply=None, current_facts=[])  # [NewFact(...)]
+```
+
+If yours calls a model, tag that call `nostream` (`model.invoke(request, {"tags": ["nostream"]})`), or its answer shows in `stream_mode="messages"`.
+
+## Beside Deep Agents
+
+Pass `UserMemoryMiddleware` in `middleware=` of `create_deep_agent`, with `checkpointer=memory.saver()`. Deep Agents' own `MemoryMiddleware`, which reads files such as `AGENTS.md`, is another thing, and both work. Deep Agents puts ours after its summarization, which was tested, and a subagent with a context of its own does not get it. A subagent that does get it, such as one with `mode="fork"`, is refused with a `ValueError`, because its task is not the user's.
 
 ## Find old facts
 
@@ -91,7 +146,7 @@ What it costs: Claude does not see its reasoning from earlier turns, and little 
 
 Your part: keep the system prompt and the tools the same within a turn. Between turns they may change, which only costs the cache. Give instructions with `system_prompt`: a `SystemMessage` that you put in the thread is gone when the thread is made again. Do not use middleware that rewrites messages which were already sent, such as `ContextEditingMiddleware`. All this was checked on the requests that `langchain-anthropic` would send, not yet at Claude's API, and no other Claude integration was looked at.
 
-No LangGraph stream mode shows the recalled facts, though a reply may of course repeat one. Callbacks, traces and `astream_events` show what the model is sent, the facts included, so do not pass those on to a browser as they are.
+No LangGraph stream mode shows the recalled facts, though a reply may of course repeat one. Callbacks, traces and `astream_events` show what the model is sent, the facts included, and what the extractor is sent and answers, so do not pass those on to a browser as they are.
 
 ## See what was recalled
 
@@ -241,10 +296,13 @@ If only saving the facts fails, the user still gets the reply, and the message s
 
 ```python
 for event in memory.failed_extractions("alice"):
-    remembering.extract("alice", event.id)
+    try:
+        remembering.extract("alice", event.id)
+    except Exception as error:  # It stays in the list, and the others go on.
+        print(event.id, type(error).__name__)
 ```
 
-`extract` raises if it fails again. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
+`extract` raises if it fails again. A message that the model refused stays in `failed_extractions`, and asking again costs again and most likely ends the same, so a job that runs often should remember those that raised `ModelRefusalError` (from `langchain_core.exceptions`) and skip them. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
 
 A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, so do not send that message again as a failed one. The LangGraph thread is only a cache of these events: if you delete it, if memory fails before a turn begins, or if two turns ran at once, the conversation goes on from the turns that have a reply, as plain text without tool calls. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
 

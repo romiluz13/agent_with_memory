@@ -1,4 +1,4 @@
-"""What one turn reads and stores. `Memory` makes a `Turn`, and only `MemoryMiddleware` uses it."""
+"""What one turn reads and stores. `Memory` makes a `Turn` for `UserMemoryMiddleware`."""
 
 from collections.abc import Callable, Sequence
 from contextlib import suppress
@@ -19,7 +19,7 @@ from agent_with_memory.documents import (
     to_event,
     to_fact,
 )
-from agent_with_memory.queries import closed_by, current, facts_by_id, newest, own_event
+from agent_with_memory.queries import closed_by, closing, current, facts_by_id, newest, own_event
 from agent_with_memory.search import Search
 from agent_with_memory.thread_keys import Run, ThreadKeys
 from agent_with_memory.time_limits import patience
@@ -181,13 +181,7 @@ class Turn:
         """
         event = self._own_event(message_id)
         self._mark_extraction(message_id, failed=True)
-        replies = {
-            "kind": "event",
-            "user": self._user,
-            "conversation": event["conversation"],
-            "role": "assistant",
-            "time": {"$lt": event["time"]},
-        }
+        replies = {**self._here, "role": "assistant", "time": {"$lt": event["time"]}}
         previous = newest(self._collection, replies, "time", 1)
         own = [fact["_id"] for fact in self._facts_from(message_id)]
         others = {"kind": "fact", "user": self._user, "_id": {"$nin": own}}
@@ -261,10 +255,7 @@ class Turn:
                     # The last change of a current fact is that the user restored it.
                     "changes.time": {"$not": {"$gte": event["time"]}},
                 }
-                change = {"time": now, "replaced_by": fact_id}
-                self._collection.update_many(
-                    may_be_replaced, {"$set": {"current": False}, "$push": {"changes": change}}
-                )
+                self._collection.update_many(may_be_replaced, closing(fact_id, now))
 
     # What several of these need
 

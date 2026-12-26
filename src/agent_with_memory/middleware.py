@@ -1,4 +1,4 @@
-"""`MemoryMiddleware`: how a turn goes.
+"""`UserMemoryMiddleware`: how a turn goes.
 
 1. `before_agent` finds what the user said in this call, stores it, and recalls facts for it. If the
    last turn failed, the thread is new or it lacks a turn that ran at the same time, the thread is
@@ -59,7 +59,8 @@ class Extractor(Protocol):
     """Finds facts in what the user said.
 
     `message` is the only source of facts. `previous_reply` is context, so that "yes, that one"
-    can be understood. `current_facts` holds every current fact of the user.
+    can be understood. `current_facts` holds every current fact of the user,
+    the last to become current first.
 
     Return a `NewFact` for each fact found. Name in `replaces` the ids of the facts it makes untrue,
     and leave out a fact that may still be true.
@@ -90,7 +91,7 @@ class TurnState(AgentState[Any]):
     error: NotRequired[Annotated[Exception, UntrackedValue, PrivateStateAttr]]
 
 
-class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
+class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     """Gives a LangChain agent memory across conversations.
 
     Before a turn it stores the user's messages and recalls facts for them. Each model request
@@ -99,7 +100,8 @@ class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     If a turn fails, send the same message again, or go on with another one. Either way the failed
     attempt is not part of the conversation. If only the extraction failed, call `extract`.
 
-    Put it first in the middleware list, so that the last user message it sees is the user's own.
+    Put it before any middleware that adds a message, so that the last user message it sees is the
+    user's own.
     """
 
     state_schema = TurnState
@@ -115,7 +117,11 @@ class MemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         self._recalled: WeakKeyDictionary[Run, dict[str, list[Fact]]] = WeakKeyDictionary()
 
     def before_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any]:
-        turn = self._memory._turn(get_config())
+        config = get_config()
+        if config["configurable"].get("ls_agent_type") == "subagent":  # Set by Deep Agents.
+            why = "A subagent's task is not the user's. Leave UserMemoryMiddleware out of subagents"
+            raise ValueError(why + ', and do not use mode="fork", which gives one the agent\'s.')
+        turn = self._memory._turn(config)
         # An error is raised later, by the model call or after_agent. A hook that raises cannot
         # change the thread, and what this call brought would go out with the next message. The
         # thread is only a cache, so it is emptied, and the next call builds it again.

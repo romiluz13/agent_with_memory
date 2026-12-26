@@ -12,6 +12,7 @@ docker compose up -d --wait      # start local MongoDB on 127.0.0.1:27017
 uv run ruff check && uv run ruff format --check
 uv run mypy
 uv run pytest                    # needs MongoDB, no API key
+tests/install.sh                 # installs a tag of a clone into an empty environment, needs MongoDB
 
 # The same on the oldest supported Python. Run it after the above: both use one test database.
 uv run --isolated --python 3.12 ruff check
@@ -28,7 +29,8 @@ If port 27017 is taken, set `MONGODB_PORT` for Docker Compose and `MONGODB_URI` 
 All are in `src/agent_with_memory/`. What a developer uses comes first, and `__init__.py` lists it in the order in which they meet it:
 
 - `memory.py`: `Memory`, all that an application calls. Its public methods are those that the README shows, and a test holds that. What only a turn needs belongs in `Turn`.
-- `middleware.py`: `MemoryMiddleware`, which with `model_request.py` is the only code that knows the shape of a turn and its requests, but for `asked`, which `saver.py` reads. Its first lines tell how a turn goes. `extract` does the last step again for one message. `Extractor` is the callable it takes.
+- `middleware.py`: `UserMemoryMiddleware`, which with `model_request.py` is the only code that knows the shape of a turn and its requests, but for `asked`, which `saver.py` reads. Its first lines tell how a turn goes. `extract` does the last step again for one message. `Extractor` is the callable it takes.
+- `model_extractor.py`: `ModelExtractor`, the `Extractor` that comes with the package, with the instructions that the model gets. It knows nothing of the database.
 - `documents.py`: what the collection holds, as dataclasses: `Event`, `Fact`, `NewFact`, `Receipt`, `Recalled`.
 
 What they are made of:
@@ -53,7 +55,7 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 ## Rules the tests hold
 
 - `memory.config(user, conversation)` makes the thread id, and the saver reads the user and conversation back from it. A thread id of any other form is refused. The check catches mistakes; it does not prove who made the id. Never build one by hand.
-- `MemoryMiddleware` comes first in the middleware list. After another middleware that adds a message, it would take that message for the user's.
+- `UserMemoryMiddleware` comes before any middleware that adds a message, or it would take that message for the user's. Deep Agents puts it after its summarization, which is tested.
 - `before_agent` decides which messages are the user's, and their ids are kept for the turn. Never look for "the last HumanMessage" later, because other middleware may have added one.
 - Several user messages in one call are one turn. Each is stored and gives its own facts. The last one carries the facts and the receipt, because the reply follows it.
 - A turn is open until its reply is stored. A thread is only a cache of events. It is left as it is if its last turn is complete and it has held as many replies as are stored in the conversation. Otherwise it is made again from the completed turns in the events. So nothing of a failed turn reaches a later request, and nothing of a turn that ran at the same time is missing.
@@ -79,7 +81,8 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - Recall gives facts, never messages. The search indexes read `statement` and `embedding`, and only facts have these fields. Never give another kind of document one of them: with vectors made by MongoDB, whoever uses the package would pay for a vector of each.
 - The search indexes lag. Each search therefore filters by user, kind and currency, fetches more than it needs, and matches the same filter again on the documents as they are now.
 - A search has one time limit for all it does in MongoDB, the second try included. A timeout or a lost connection is a failure like any other. The second try, by words, is for errors: a hang leaves no time for it. An embeddings object is outside the limit.
-- Missing search indexes are logged in the first turn of a process. A turn with nothing to search tries the look once in a process. A search looks as long as it has no answer, and a timeout is none.
+- Missing search indexes are logged in the first turn of a process. A turn with nothing to search tries the look once in a process. A search looks again as long as it has not found them all ready.
+- An error of an embeddings object is logged by its type only, because it may repeat the text.
 - Search may fail, lack its indexes or lack its vectors. The turn then goes on with what is left: text search if only vectors fail, otherwise the newest. The log and the receipt say so.
 - The receipt is stored when the facts are chosen, before the model is called. It holds ids, places and how search went, never text.
 - Creating indexes is a step of its own. Opening `Memory` never creates one. There are at most two search indexes.
@@ -95,6 +98,8 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - `restore` leaves both facts current. A fact's changes hold ids, never text. They are only ever added to, except that a repeated extraction takes back its own.
 - `NewFact` refuses anything but a text and a tuple of ids, because a model fills it in. One malformed fact fails the whole extraction, and nothing is stored.
 - `fact_history` follows every fact that was replaced, restored or not, and lists each once.
+- `ModelExtractor` takes an answer only if it is whole and in the form asked for. LangChain closes the brackets of a cut-off one, so the answer is read here: text must be valid JSON from its first brace to its last, a tool call must be the only one, and the model never streams, because nothing is left to see of a cut-off call that came in pieces. LangChain gets the schema and not the class, because it logs what does not fit a class. It raises outside of `except`, so that no error or log line holds what the user or the model said. Its call is tagged `nostream`.
+- A run that Deep Agents marks as a subagent is refused before anything is stored, because its task is not the user's.
 - A failed extraction, or one that returns a plain string, keeps the reply and marks the user's event. The mark is set before the extractor runs and cleared when the facts are stored, so a crash leaves it too.
 - A turn needs `memory.saver()`. When a run begins, the saver puts a `Run` in LangGraph's config: the user, their thread key, what they have forgotten and the time. The middleware reads it there, and refuses to work without it. A sub-graph keeps the `Run` of its parent. An agent that a tool calls may get its caller's config, so a `Run` counts only for its own thread id and its own Memory: otherwise one user would be sent what another said.
 - Every write of a `Turn` that holds text or a receipt (message, receipt, reply, facts) is a transaction that also changes the user document, and fails if the thread key is no longer the one the run began with. Vectors are made before the transaction, because they can take long.
@@ -115,7 +120,9 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 
 GitHub runs lint, types and all tests on Python 3.12 and 3.15 for each push to `main` or `v2` and each pull request (`.github/workflows/tests.yml`).
 
-There is one seam: a real `create_agent` with the middleware, on a real MongoDB, with a scripted model that keeps the requests it was sent (`tests/conftest.py`). Test what the model was sent, what `Memory` returns and what the raw database holds. When a test claims text is absent, first show that the same scan finds text that is there.
+`tests/extraction_cases.json` holds messages for a run of the extractor's instructions on a real model, with what may be saved from each and what must not. It is judged so: a missing `save`, anything of `not` and a wrong `replaces` are errors; a further fact is counted and shown, not an error. Nothing has run them yet.
+
+There is one main seam: a real `create_agent` with the middleware, on a real MongoDB, with a scripted model that keeps the requests it was sent (`tests/conftest.py`). `ModelExtractor` has a seam of its own, called directly with a `ChatAnthropic` whose call to Anthropic is scripted (`tests/test_model_extractor.py`). Test what the model was sent, what `Memory` returns and what the raw database holds. When a test claims text is absent, first show that the same scan finds text that is there.
 
 Claude's rules about thinking are checked on what `langchain-anthropic` would send (`Claude` in `tests/test_claude_requests.py`). `tests/test_live_claude.py` asks Claude itself. It costs a little, so it is skipped unless both `ANTHROPIC_API_KEY` and `AGENT_WITH_MEMORY_LIVE=1` are set.
 

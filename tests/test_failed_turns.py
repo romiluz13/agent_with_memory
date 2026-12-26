@@ -25,7 +25,7 @@ from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import ServerSelectionTimeoutError
 
-from agent_with_memory import Event, Fact, Memory, MemoryMiddleware, NewFact
+from agent_with_memory import Event, Fact, Memory, NewFact, UserMemoryMiddleware
 from agent_with_memory.turn import Turn
 
 
@@ -617,7 +617,7 @@ def fails_once(extractor: Callable[..., Sequence[NewFact]]) -> Callable[..., Seq
 
 
 def retry(chat: Chat, message: Event, extractor: Any = scripted_extractor) -> None:
-    MemoryMiddleware(chat.memory, extractor).extract("alice", message.id)
+    UserMemoryMiddleware(chat.memory, extractor).extract("alice", message.id)
 
 
 def test_a_failed_extraction_can_be_tried_again_alone(chat: Chat) -> None:
@@ -674,7 +674,7 @@ def test_only_a_users_own_message_can_be_extracted(chat: Chat) -> None:
 
     for user, id in [("bob", asked.id), ("alice", reply.id), ("alice", paris.id), ("alice", "?")]:
         with pytest.raises(ValueError, match="no message"):
-            MemoryMiddleware(chat.memory, scripted_extractor).extract(user, id)
+            UserMemoryMiddleware(chat.memory, scripted_extractor).extract(user, id)
 
     assert chat.memory.events("alice", "first") == [asked, reply]
     assert chat.memory.current_facts("alice") == [paris]
