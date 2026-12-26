@@ -22,10 +22,11 @@ from conftest import (
 )
 from langchain_core.embeddings import Embeddings
 from langchain_core.messages import HumanMessage
+from proxy import Proxy
 from pymongo import MongoClient
 from pymongo.collection import Collection
 from pymongo.database import Database
-from pymongo.errors import OperationFailure
+from pymongo.errors import ConnectionFailure, ExecutionTimeout, OperationFailure
 from pymongo.monitoring import CommandListener
 from pymongo.server_api import ServerApi
 
@@ -103,7 +104,7 @@ def test_what_may_not_be_recalled_does_not_crowd_out_what_may(
     writer, crowd, target = chat_with_vectors, ["Dinner"] * 60, "Eats dinner in the rain"
     add_facts(writer, target)
     replaced = add_facts(writer, *crowd)
-    add_facts(writer, *(f"Owns book {n}" for n in range(10)), replaces=tuple(replaced))
+    add_facts(writer, *(f"Owns book {n}" for n in range(20)), replaces=tuple(replaced))
     add_facts(writer, *crowd, user="bob")
     add_messages(writer, *crowd)
     wait_for_search(db)
@@ -123,7 +124,7 @@ def test_a_result_that_is_out_of_date_is_matched_again(
     chat: Chat, db: Database[Document], change: Document
 ) -> None:
     [fact] = add_facts(chat, "Allergic to shellfish")
-    add_facts(chat, *(f"Owns book {n}" for n in range(10)))
+    add_facts(chat, *(f"Owns book {n}" for n in range(21)))  # So that there is a search also then.
     target = {"_id": fact}
     before = db["memory"].find_one(target)
     assert before
@@ -165,7 +166,7 @@ def test_facts_replaced_a_moment_ago_leave_no_gaps_in_what_is_found(
 
 def test_recall_searches_for_every_message_of_the_turn(chat: Chat, db: Database[Document]) -> None:
     add_facts(chat, "Allergic to shellfish", "Afraid of dogs")
-    add_facts(chat, *(f"Owns book {n}" for n in range(10)))
+    add_facts(chat, *(f"Owns book {n}" for n in range(20)))
     wait_for_search(db)
 
     chat.say([HumanMessage("Any shellfish?"), HumanMessage("Any dogs?")], conversation="asking")
@@ -177,18 +178,21 @@ def test_recall_searches_for_every_message_of_the_turn(chat: Chat, db: Database[
 def test_a_memory_that_is_both_new_and_a_match_is_sent_once(
     chat: Chat, db: Database[Document]
 ) -> None:
+    add_facts(chat, *(f"Owns book {n}" for n in range(20)))
     [shellfish] = add_facts(chat, "Allergic to shellfish")
     wait_for_search(db)
 
-    assert chat.recalled("Shellfish") == ["Allergic to shellfish"]
-    assert receipt(chat) == Receipt("text", (Seen(shellfish, newest=1, found=1),))
+    assert chat.recalled("Shellfish").count("Allergic to shellfish") == 1
+    assert receipt(chat).search == "text"
+    assert receipt(chat).facts[0] == Seen(shellfish, newest=1, found=1)
+    assert len(receipt(chat).facts) == 20, "the place that it does not take twice is filled"
 
 
 def test_the_receipt_is_stored_before_the_model_is_called(
     chat: Chat, db: Database[Document]
 ) -> None:
-    old, *_ = add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
-    newest = [fact.id for fact in chat.memory.current_facts("alice")[:10]]
+    old, *_ = add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
+    newest = [fact.id for fact in chat.memory.current_facts("alice")[:19]]
     wait_for_search(db)
     chat.use(replies=down())
 
@@ -221,11 +225,11 @@ def test_the_newest_facts_are_read_through_an_index(chat: Chat, db: Database[Doc
     add_facts(chat, *(f"Owns book {n}" for n in range(50)), user="bob")
 
     with profiled(db) as operations:
-        assert len(chat.recalled()) == 10
+        assert len(chat.recalled()) == 20
 
-    [newest] = [o for o in operations if o["command"].get("limit") == 10]
+    [newest] = [o for o in operations if o["command"].get("limit") == 21]
     assert newest["planSummary"].startswith("IXSCAN")
-    assert newest["docsExamined"] == 10
+    assert newest["docsExamined"] == 21
     assert "hasSortStage" not in newest
 
 
@@ -276,7 +280,7 @@ def test_a_refused_vector_index_leaves_search_by_words(
 ) -> None:
     memory = Memory(new_collection, "voyage-4")
     chat = Chat(memory)
-    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
+    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
     assert "Allergic to shellfish" not in chat.recalled("Shellfish")
     assert receipt(chat).search == "unavailable"
 
@@ -290,6 +294,7 @@ def test_a_refused_vector_index_leaves_search_by_words(
     assert len(caplog.records) == 1, "the warning is given once"
     caplog.clear()
     Chat(Memory(new_collection, "voyage-4")).recalled("Shellfish")
+    assert receipt(chat).search == "text", "the index that is not there was not asked"
     [warning] = caplog.records
     assert "by meaning" in warning.message and "memory_vector" in warning.message
     assert "by words" not in warning.message
@@ -299,7 +304,7 @@ def test_without_the_text_index_search_by_meaning_remains(
     chat: Chat, new_collection: Collection[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
     chat = Chat(Memory(new_collection, Meanings()))
-    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
+    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
     caplog.clear()
     Memory(new_collection, Meanings()).create_indexes()
     new_collection.drop_search_index("memory_text")
@@ -318,8 +323,10 @@ def test_without_indexes_the_newest_facts_are_recalled_and_one_warning_says_so(
     chat_without_indexes: Chat, caplog: pytest.LogCaptureFixture
 ) -> None:
     add_facts(chat_without_indexes, "Allergic to shellfish")
+    add_facts(chat_without_indexes, *(f"Owns book {n}" for n in range(20)))
 
-    assert chat_without_indexes.recalled("Shellfish") == ["Allergic to shellfish"]
+    books = [f"Owns book {n}" for n in reversed(range(20))]
+    assert chat_without_indexes.recalled("Shellfish") == books
 
     assert receipt(chat_without_indexes).search == "unavailable"
     [warning] = caplog.records
@@ -336,9 +343,9 @@ def test_a_mongodb_that_refuses_to_list_search_indexes_does_not_end_the_turn(
         with pytest.raises(OperationFailure, match="listSearchIndexes"):
             list(client[db.name]["memory"].list_search_indexes())
         chat = Chat(Memory(client[db.name]["memory"]))
-        add_facts(chat, "Allergic to shellfish")
+        add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
 
-        assert chat.recalled("Shellfish") == ["Allergic to shellfish"]
+        assert len(chat.recalled("Shellfish")) == 20
         assert receipt(chat).search == "unavailable"
 
     [warning] = caplog.records
@@ -348,6 +355,7 @@ def test_a_mongodb_that_refuses_to_list_search_indexes_does_not_end_the_turn(
 def test_with_indexes_there_is_no_warning(
     chat_with_vectors: Chat, caplog: pytest.LogCaptureFixture
 ) -> None:
+    add_facts(chat_with_vectors, *(f"Owns book {n}" for n in range(21)))  # So that it searches.
     chat_with_vectors.use(replies=[""])
 
     chat_with_vectors.say(HumanMessage([PICTURE]), conversation="asking")
@@ -362,7 +370,7 @@ def test_with_indexes_there_is_no_warning(
 def test_a_very_long_message_is_searched_by_its_beginning_and_its_end(
     chat: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture, pasted: str
 ) -> None:
-    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
+    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
     wait_for_search(db)
 
     message = pasted.format(" ".join(f"word{n}" for n in range(2000)))
@@ -382,7 +390,7 @@ def test_when_embeddings_fail_nothing_is_lost_and_text_search_still_recalls(
     chat: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
     chat = Chat(Memory(db["memory"], Down()))
-    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
+    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
     wait_for_search(db)
 
     assert "Allergic to shellfish" in chat.recalled("Shellfish")
@@ -421,7 +429,7 @@ class TooShort(Meanings):
 def test_when_vector_search_fails_text_search_still_recalls(
     chat: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
-    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(10)))
+    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
     wait_for_search(db)
     chat = Chat(Memory(db["memory"], TooShort()))
 
@@ -434,9 +442,10 @@ def test_when_all_search_fails_the_turn_goes_on_with_the_newest_facts(
     chat_with_vectors: Chat, caplog: pytest.LogCaptureFixture
 ) -> None:
     too_long_to_index = "a" * 40_000
-    add_facts(chat_with_vectors, "Allergic to shellfish", user=too_long_to_index)
+    books = (f"Owns book {n}" for n in range(20))
+    add_facts(chat_with_vectors, "Allergic to shellfish", *books, user=too_long_to_index)
 
-    assert chat_with_vectors.recalled("Shellfish", too_long_to_index) == ["Allergic to shellfish"]
+    assert len(chat_with_vectors.recalled("Shellfish", too_long_to_index)) == 20
     assert receipt(chat_with_vectors, too_long_to_index).search == "unavailable"
     assert "indexed as token" in caplog.text
 
@@ -460,8 +469,8 @@ def test_a_search_whose_index_is_not_ready_is_not_tried(chat: Chat, db: Database
     commands = Commands()
     with MongoClient[Document](MONGODB_URI, event_listeners=[commands]) as client:
         chat = Chat(Memory(client[db.name]["never_indexed"], Meanings()))
-        add_facts(chat, "Allergic to shellfish")
-        assert chat.recalled("Shellfish") == ["Allergic to shellfish"]
+        add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
+        assert len(chat.recalled("Shellfish")) == 20
 
     assert "aggregate" in str(commands.sent), "the listener is blind"
     assert "$rankFusion" not in str(commands.sent)
@@ -477,8 +486,8 @@ def test_the_name_of_a_model_leaves_the_embedding_to_mongodb(
             Memory(client[db.name][new_collection.name], "voyage-4").create_indexes()
         # The vector index here is ready, but was not made for this, so MongoDB refuses the query.
         chat = Chat(Memory(client[db.name]["memory"], "voyage-4"))
-        add_facts(chat, "Allergic to shellfish")
-        assert chat.recalled("What about dinner?") == ["Allergic to shellfish"]
+        add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
+        assert len(chat.recalled("What about dinner?")) == 20
         assert receipt(chat).search == "text"
 
     created = [command for command in commands.sent if "createSearchIndexes" in command]
@@ -565,3 +574,198 @@ def test_no_search_finds_a_message_or_a_reply(
     of_alice = {"index": "memory_vector", "filter": {"user": "alice"}, **nearest}
     for search in ({"$search": everywhere}, {"$vectorSearch": of_alice}):
         assert [found["kind"] for found in db["memory"].aggregate([search])] == ["fact"]
+
+
+class Counting(Meanings):
+    """Notes each text that is to be searched with."""
+
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    def embed_query(self, text: str) -> list[float]:
+        self.queries.append(text)
+        return super().embed_query(text)
+
+
+def test_up_to_twenty_facts_are_all_sent_and_nothing_is_searched(db: Database[Document]) -> None:
+    commands, vectors = Commands(), Counting()
+    with MongoClient[Document](MONGODB_URI, event_listeners=[commands]) as client:
+        chat = Chat(Memory(client[db.name]["memory"], vectors))
+        add_facts(chat, *(f"Owns book {n}" for n in range(20)))
+        wait_for_search(db)
+        commands.sent.clear()
+        vectors.queries.clear()
+
+        assert chat.recalled("Shellfish") == [f"Owns book {n}" for n in reversed(range(20))]
+
+        assert receipt(chat).search == "unused"
+        assert [fact.newest for fact in receipt(chat).facts] == list(range(1, 21))
+    assert "insert" in str(commands.sent) or "update" in str(commands.sent), "the listener is blind"
+    assert "$rankFusion" not in str(commands.sent) and "listSearchIndexes" not in str(commands.sent)
+    assert vectors.queries == []
+
+
+def test_beyond_twenty_facts_up_to_ten_are_found_and_the_newest_fill_up_to_twenty(
+    chat: Chat, db: Database[Document]
+) -> None:
+    add_facts(chat, "Allergic to shellfish", "Afraid of dogs")
+    add_facts(chat, *(f"Owns book {n}" for n in range(19)))
+    wait_for_search(db)
+
+    one_found = chat.recalled("Shellfish")
+    none_found = chat.recalled("Anything")
+
+    books = [f"Owns book {n}" for n in reversed(range(19))]
+    assert one_found == [*books, "Allergic to shellfish"], "never fewer than with 20"
+    assert len(none_found) == 20 and none_found[:19] == books
+    assert receipt(chat).search == "text"
+
+
+def test_what_is_found_stays_and_the_newest_give_way(chat: Chat, db: Database[Document]) -> None:
+    add_facts(chat, *(f"Ate shellfish {n}" for n in range(12)))
+    add_facts(chat, *(f"Owns book {n}" for n in range(30)))
+    wait_for_search(db)
+
+    recalled = chat.recalled("Shellfish")
+
+    assert recalled[:10] == [f"Owns book {n}" for n in reversed(range(20, 30))]
+    assert len(recalled) == 20
+    assert all(fact.startswith("Ate shellfish") for fact in recalled[10:])
+    assert [fact.found for fact in receipt(chat).facts[10:]] == list(range(1, 11))
+
+
+def test_missing_indexes_are_logged_in_the_first_turn_of_a_process(
+    chat_without_indexes: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture
+) -> None:
+    commands = Commands()
+    with MongoClient[Document](MONGODB_URI, event_listeners=[commands]) as client:
+        chat = Chat(Memory(client[db.name]["never_indexed"]))
+        chat.say("Hello")
+        [warning] = caplog.records
+        assert "create_indexes()" in warning.message
+        commands.sent.clear()
+
+        chat.say("Hello again")
+
+    assert "listSearchIndexes" not in str(commands.sent)
+    assert len(caplog.records) == 1
+
+
+BOOKS = [f"Owns book {n}" for n in range(20)]
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["hung", "cut"])
+def test_a_search_that_hangs_or_is_cut_off_counts_as_unavailable_after_one_time_limit(
+    db: Database[Document], monkeypatch: pytest.MonkeyPatch, cut: bool
+) -> None:
+    """The limit is for both tries together: by words and meaning, and then by words alone."""
+    monkeypatch.setattr("agent_with_memory.time_limits.SEARCH_PATIENCE", 2)
+    with Proxy() as proxy, MongoClient[Document](proxy.uri) as client:
+        chat = Chat(Memory(client[db.name]["memory"], Meanings()))
+        add_facts(chat, "Allergic to shellfish", *BOOKS)
+        wait_for_search(db)
+        proxy.fail(b"$rankFusion", cut=cut)
+        started = time.monotonic()
+
+        recalled = chat.recalled("Shellfish")
+
+        assert time.monotonic() - started < 3.5, "two limits of 2 seconds would take 4"
+        assert proxy.failed
+        assert recalled == BOOKS[::-1]
+        assert receipt(chat).search == "unavailable"
+
+
+def test_a_hung_look_for_the_indexes_does_not_hold_the_turn(
+    db: Database[Document], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_with_memory.time_limits.SEARCH_PATIENCE", 1)
+    with Proxy() as proxy, MongoClient[Document](proxy.uri) as client:
+        chat = Chat(Memory(client[db.name]["memory"]))
+        proxy.fail(b"$listSearchIndexes")
+        started = time.monotonic()
+
+        result = chat.say("Hello")
+
+        assert time.monotonic() - started < 3
+        assert proxy.failed
+        assert result["messages"][-1].text == "ok"
+
+
+class SlowQuery(Meanings):
+    """Takes longer for a message than a search may."""
+
+    def embed_query(self, text: str) -> list[float]:
+        time.sleep(1.5)
+        return super().embed_query(text)
+
+
+def test_the_time_for_the_vector_is_not_taken_from_the_search(
+    chat: Chat, db: Database[Document], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_with_memory.time_limits.SEARCH_PATIENCE", 1)
+    add_facts(chat, "Allergic to shellfish", *BOOKS)
+    wait_for_search(db)
+    chat = Chat(Memory(db["memory"], SlowQuery()))
+
+    assert "Allergic to shellfish" in chat.recalled("Shellfish")
+    assert receipt(chat).search == "hybrid"
+
+
+@pytest.mark.parametrize("command", [b"", b"current_since"], ids=["from the start", "at recall"])
+def test_when_all_of_mongodb_is_away_the_turn_fails(db: Database[Document], command: bytes) -> None:
+    # Long enough to connect again after a cut, so that only the command that is cut fails.
+    with (
+        Proxy() as proxy,
+        MongoClient[Document](proxy.uri, serverSelectionTimeoutMS=3000) as client,
+    ):
+        chat = Chat(Memory(client[db.name]["memory"]))
+        chat.say("Hello")
+        proxy.fail(command, cut=True)
+        calls = len(chat.model.requests)
+
+        with pytest.raises(ConnectionFailure):
+            chat.say("Are you there?")
+
+        assert len(chat.model.requests) == calls
+
+
+def time_out(*_: Any, **__: Any) -> Any:
+    """As MongoDB answers when the time of a command is over, which is an `OperationFailure` too."""
+    raise ExecutionTimeout("operation exceeded time limit", 50)
+
+
+def test_a_look_that_ran_out_of_time_is_not_taken_for_a_mongodb_without_search(
+    chat: Chat,
+    db: Database[Document],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """And a turn that searches looks again, though one with nothing to search does not."""
+    add_facts(chat, "Allergic to shellfish", *BOOKS)
+    wait_for_search(db)
+    chat = Chat(Memory(db["memory"]))
+    with monkeypatch.context() as patched:
+        patched.setattr(Collection, "list_search_indexes", time_out)
+        chat.say("Hello", user="bob")
+        assert "Could not look" in caplog.text
+        assert "create_indexes" not in caplog.text
+
+        chat.say("Hello", user="bob")
+        assert caplog.text.count("Could not look") == 1, "tried once with nothing to search"
+
+    assert "Allergic to shellfish" in chat.recalled("Shellfish")
+    assert receipt(chat).search == "text"
+
+
+def test_a_picture_in_the_first_turn_does_not_skip_the_look(
+    db: Database[Document], caplog: pytest.LogCaptureFixture
+) -> None:
+    chat = Chat(Memory(db["never_indexed"]))
+    add_facts(chat, "Allergic to shellfish", *BOOKS)
+    caplog.clear()
+    chat = Chat(Memory(db["never_indexed"]))
+
+    chat.say(HumanMessage([PICTURE]))
+
+    [warning] = caplog.records
+    assert "create_indexes()" in warning.message

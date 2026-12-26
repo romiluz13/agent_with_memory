@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from pymongo import DESCENDING
 from pymongo.collection import Collection
 
-from agent_with_memory.documents import Document
+from agent_with_memory.documents import Document, Fact, to_fact
 
 
 def current(user: str) -> Document:
@@ -29,6 +29,13 @@ def newest(
     """The documents that are last by `field`, last first. All of them without a limit."""
     found = collection.find(where, {"embedding": 0})
     return list(found.sort([(field, DESCENDING), ("_id", DESCENDING)]).limit(limit))
+
+
+def facts_by_id(collection: Collection[Document], user: str, ids: Sequence[str]) -> dict[str, Fact]:
+    """The user's facts with these ids, current or not. One that is deleted is missing."""
+    stored = {"_id": {"$in": ids}, "kind": "fact", "user": user}
+    found = collection.find(stored, {"embedding": 0})
+    return {document["_id"]: to_fact(document) for document in found}
 
 
 def own_event(collection: Collection[Document], user: str, event_id: str) -> Document:

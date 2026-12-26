@@ -61,15 +61,15 @@ def test_a_replaced_fact_is_not_in_the_next_turn(chat: Chat) -> None:
     assert "Paris" not in chat.model.last_request
 
 
-def test_a_replaced_fact_takes_no_place_among_the_ten(chat: Chat) -> None:
-    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 13)])
-    chat.say("Here are twelve facts.")
-    twelfth = chat.memory.current_facts("alice")[0]
-    chat.use(lambda message, **context: [NewFact("Fact 13", replaces=(twelfth.id,))])
-    chat.say("The twelfth has changed.")
+def test_a_replaced_fact_takes_no_place_among_the_twenty(chat: Chat) -> None:
+    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 23)])
+    chat.say("Here are twenty-two facts.")
+    last = chat.memory.current_facts("alice")[0]
+    chat.use(lambda message, **context: [NewFact("Fact 23", replaces=(last.id,))])
+    chat.say("The last has changed.")
 
     chat.use()
-    assert chat.recalled() == ["Fact 13", *(f"Fact {n}" for n in range(11, 2, -1))]
+    assert chat.recalled() == ["Fact 23", *(f"Fact {n}" for n in range(21, 2, -1))]
 
 
 def test_each_fact_in_a_message_replaces_its_own(chat: Chat) -> None:
@@ -109,12 +109,12 @@ def test_memory_is_in_every_model_call_of_a_turn(chat: Chat) -> None:
     assert first[0] == second[0]
 
 
-def test_recall_gives_the_ten_newest_facts_newest_first(chat: Chat) -> None:
-    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 13)])
-    chat.say("Here are twelve facts.")
+def test_recall_without_a_match_gives_the_twenty_newest_facts_newest_first(chat: Chat) -> None:
+    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 23)])
+    chat.say("Here are twenty-two facts.")
 
     chat.use()
-    assert chat.recalled() == [f"Fact {n}" for n in range(12, 2, -1)]
+    assert chat.recalled() == [f"Fact {n}" for n in range(22, 2, -1)]
 
 
 def test_another_user_never_receives_the_fact(chat: Chat) -> None:
@@ -495,13 +495,13 @@ def test_a_restored_fact_counts_as_new_and_keeps_its_date(chat: Chat) -> None:
     chat.say("I live in Paris.")
     [paris] = chat.memory.current_facts("alice")
     chat.say("I live in Rome.")
-    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 11)])
-    chat.say("Here are ten facts.")
+    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 21)])
+    chat.say("Here are twenty facts.")
 
     chat.memory.restore("alice", paris.id)
 
     chat.use()
-    assert chat.recalled() == ["Lives in Paris", *(f"Fact {n}" for n in range(10, 1, -1))]
+    assert chat.recalled() == ["Lives in Paris", *(f"Fact {n}" for n in range(20, 1, -1))]
     assert chat.memory.current_facts("alice")[0].time == paris.time
 
 
@@ -614,8 +614,8 @@ def test_each_recalled_fact_is_sent_with_the_time_it_was_said(
 
 def test_the_extractor_can_replace_a_fact_too_old_to_be_recalled(chat: Chat) -> None:
     chat.say("I live in Paris.")
-    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 11)])
-    chat.say("Here are ten facts.")
+    chat.use(lambda message, **context: [NewFact(f"Fact {n}") for n in range(1, 21)])
+    chat.say("Here are twenty facts.")
     chat.use()
     assert "Lives in Paris" not in chat.recalled()
 

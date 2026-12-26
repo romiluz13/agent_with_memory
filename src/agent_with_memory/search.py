@@ -6,15 +6,15 @@ rank. Both indexes read the field "statement", which only facts have. A message 
 """
 
 import logging
-from contextlib import suppress
 from time import monotonic, sleep
 
 from langchain_core.embeddings import Embeddings
 from pymongo.collection import Collection
-from pymongo.errors import OperationFailure
+from pymongo.errors import OperationFailure, PyMongoError
 from pymongo.operations import SearchIndexModel
 
 from agent_with_memory.documents import Document, Searched
+from agent_with_memory.time_limits import search_patience
 from agent_with_memory.vectors import MadeByMongoDB, MadeHere
 
 logger = logging.getLogger(__name__)
@@ -40,7 +40,8 @@ class Search:
         elif embeddings is not None:
             self._vectors = MadeHere(embeddings)
         self._kinds = {"text", "vector"} if self._vectors else {"text"}
-        self._missing = self._kinds  # Until the first search has looked.
+        self._missing = self._kinds  # Until the first look.
+        self._looked = False
         self._warned = False
 
     def create_indexes(self, timeout: float) -> None:
@@ -62,6 +63,13 @@ class Search:
         if self._vectors:
             self._vectors.add_to(facts)
 
+    def look(self) -> None:
+        """For a turn with nothing to search: log missing indexes, trying once in a process."""
+        if not self._looked:
+            self._looked = True
+            with search_patience():
+                self._ready()
+
     def find(self, text: str, where: Document, limit: int) -> tuple[list[Document], Searched]:
         """The facts that satisfy `where`, those that fit the text best first.
 
@@ -70,20 +78,32 @@ class Search:
         """
         query = _both_ends(text.strip())
         if not query:
+            self.look()
             return [], "unused"
+        vector = None
+        # Before the time limit, which is for MongoDB. An embeddings object needs its own.
+        if self._vectors and not (self._warned and "vector" in self._missing):
+            vector = self._vectors.query(query)
+        with search_patience():
+            return self._try(query, vector, where, limit)
+
+    def _try(
+        self, query: str, vector: Document | None, where: Document, limit: int
+    ) -> tuple[list[Document], Searched]:
+        """By words and by meaning, as far as the indexes are ready, and by words if that fails."""
         candidates = limit * OVER_FETCH
         ready = self._ready()
         pipelines: dict[str, list[Document]] = {}
         if "text" in ready:
             pipelines["text"] = [_text_stage(query, where), {"$limit": candidates}]
-        if "vector" in ready and self._vectors and (vector := self._vectors.query(query)):
+        if "vector" in ready and vector:
             # Exact, because one user's documents are few enough to compare them all.
             stage = {"filter": where, "exact": True, "limit": candidates, **vector}
             pipelines["vector"] = [{"$vectorSearch": {"index": INDEXES["vector"], **stage}}]
         while pipelines:
             try:
                 return self._run(pipelines, where, limit), _searched(pipelines)
-            except OperationFailure:
+            except PyMongoError:  # Also a timeout or a lost connection.
                 logger.exception("Search by %s failed", " and ".join(pipelines))
                 # Making the vector may be what failed, so try once more with text alone.
                 if not pipelines.pop("vector", None):
@@ -110,8 +130,13 @@ class Search:
         """
         if self._missing:
             # A MongoDB without search refuses to list its search indexes. They stay missing.
-            with suppress(OperationFailure):
+            try:
                 self._missing = self._not_ready()
+            except PyMongoError as error:
+                # A time out is an `OperationFailure` too, and no answer.
+                if error.timeout or not isinstance(error, OperationFailure):
+                    logger.exception("Could not look for the search indexes")
+                    return set()
         if self._missing and not self._warned:
             self._warned = True
             how = {"text": "by words", "vector": "by meaning"}

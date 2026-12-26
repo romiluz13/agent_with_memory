@@ -40,7 +40,7 @@ agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config(
 
 The second request carries the fact and the time it was said. `current_facts` holds all of the user's current facts, so the extractor can replace an older one too.
 
-A call may hold several user messages. Each is stored and gives its own facts. Recall searches for all of them together, and the last one carries the facts, because the reply follows it.
+A call may hold several user messages. Each is stored and gives its own facts. A search is for all of them together, and the last one carries the facts, because the reply follows it.
 
 Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it. If a tool calls another agent, give that one a config from `memory.config` too, not the tool's own.
 
@@ -50,13 +50,17 @@ Put `MemoryMiddleware` first in the middleware list. Otherwise a message that an
 
 ## Find old facts
 
-Each request gets the 10 facts that became current last, and up to 10 more that search finds for the message. Search needs indexes, which you create once:
+A user with 20 current facts or fewer has all of them in every request, the last to become current first. Nothing is searched then, and no vector is made for the message. Beyond 20, a request gets 20: up to 10 that search finds for the message, and the newest for the rest. So a fact that shares no word with the message can be left out. Search by meaning helps, but search finds 10 at most, so a fact can still be left out.
+
+Search needs indexes, which you create once:
 
 ```python
 memory.create_indexes()  # waits until they are ready
 ```
 
-Without them the agent still works, but only the newest facts are recalled, and a warning in the log says so. If search fails, the turn goes on with what is left. A fact that was just replaced is never recalled, although the indexes lag a little behind.
+Without them the agent still works, but only the newest facts are recalled, and a warning in the log says so. A fact that was just replaced is never recalled, although the indexes lag a little behind.
+
+A search has 3 seconds in MongoDB for all that it does. If it fails, hangs or loses its connection, the turn goes on with what is left. If all of MongoDB is away, the turn fails. The 3 seconds do not cover an embeddings object of yours, so give that one a timeout of its own.
 
 The second argument of `Memory` decides how search works:
 
@@ -66,7 +70,7 @@ The second argument of `Memory` decides how search works:
 | `Memory(collection, "voyage-4")` | also the same meaning. MongoDB makes the vectors. | Atlas. On your own MongoDB this is a [preview](https://www.mongodb.com/docs/search/self-managed/current/installation/docker/). It needs a Voyage AI key and the image `mongodb/mongodb-atlas-local:preview`, which this repository does not use. |
 | `Memory(collection, embeddings)` | also the same meaning. Your LangChain embeddings object makes the vectors. | whatever that object needs |
 
-Only facts are searched. The words of a message are in no search index, and no vector is stored for it. So search by meaning makes one vector for each fact, and one for each turn, to search with. It also means that what your extractor misses is not known in other conversations.
+Only facts are searched. The words of a message are in no search index, and no vector is stored for it. So search by meaning makes one vector for each fact when it is stored, and one for each turn that searches. It also means that what your extractor misses is not known in other conversations.
 
 Words are the default because they need no key. For "What can I cook tonight?" to find "Allergic to shellfish", you need one of the other two. The second has not been run yet: without a key we could only check the index and the query that are sent.
 
@@ -95,9 +99,14 @@ Each user message keeps a receipt of the facts that were sent with it, stored be
 
 ```python
 asked, reply = memory.events("alice", "second")
-asked.receipt.facts  # the id of each, and its place among the newest and in the search results
-asked.receipt.search  # "text" here: which search answered, or "unavailable"
+asked.receipt.search  # "unused" here, all facts were sent. Else which search answered, or "unavailable"
+for sent in memory.recalled("alice", asked.id):
+    sent.seen  # the fact's id, and its place among the newest and in the search results
+    sent.fact  # the fact as it was sent, or None if it has been deleted since
+    sent.source  # the message that it came from, or None
 ```
+
+A fact that was replaced since is read back too. Its text and time are as they were sent, `current` and `changes` as they are now. Of several user messages in one call, only the last holds the receipt.
 
 ## When a fact changes
 
@@ -118,6 +127,15 @@ paris.changes  # now also when it was restored
 
 The extractor only proposes. A fact is replaced only if it is the same user's, still current, said earlier than the new one, and not restored since. Otherwise both stay, so a wrong proposal cannot reach another user or undo something newer.
 
+If a fact is wrong, the user can say in their own words what is right:
+
+```python
+[home, *_] = memory.current_facts("alice")
+corrected = memory.correct("alice", home.id, "I live in Rome, near the station.")
+```
+
+No model is asked: the text is the new fact, and it replaces the one that you name, which must be current. `restore` brings an old fact back, `correct` gives it a new wording. The correction is stored as a message of the user that belongs to no conversation, so it is never sent to the model as a message, and `events("alice", None)` lists all of them.
+
 ## Forget
 
 Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see every reply that may repeat it, and choose which to keep. The database's log and backups keep older copies for a while.
@@ -133,6 +151,8 @@ forgotten = memory.forget("alice", preview, keep)
 forgotten.replies, forgotten.kept  # ids only, so you can log them
 ```
 
+To delete one message, also one that gave no fact, give `preview` its id, and then `forget` as above. Its facts go with it, and `preview.fact` is None then. What they had replaced is current again, unless a later fact has replaced the deleted one: after Paris, Rome and then Oslo, deleting the message about Rome leaves Paris replaced, now by Oslo. Only a user's own message can be named, and a reply goes with the message that it answered. The id of a correction does what the id of its fact does: the wrong fact goes too, and does not come back.
+
 A reply is listed first if it answered one of these messages ("answers"), then if the fact was sent with its question ("sent"), then if one of the two came before it in its conversation ("later"). `asked` is empty if the question was forgotten earlier. A reply that you keep and that repeats the fact goes to the model again.
 
 With 20 facts or fewer, almost every reply was sent every fact, so the list holds nearly all of them. Offer "keep none" and "keep all" first, and the list to those who want to look. A question whose reply goes stays stored, but it is not sent to the model in its conversation any more. So with "keep none" the model loses most of the conversation.
@@ -140,7 +160,7 @@ With 20 facts or fewer, almost every reply was sent every fact, so the list hold
 The preview also shows:
 
 - `replaced`: the older facts behind this one, and `others`: more facts from the same messages. They go too.
-- `current_again`: facts that one of `others` had replaced.
+- `current_again`: facts that one of those that go had replaced, and that nothing has overtaken since.
 - `same_text`: other current facts that say the same. They stay, so forget them as well if you want them gone.
 - `waiting`: conversations in which a turn waits for approval. That turn ends.
 
@@ -151,20 +171,52 @@ The preview also shows:
 What it costs:
 
 - Every thread of the user is made again from the messages that remain, so the tool calls of earlier turns are gone from the thread. A turn that waits for approval cannot go on, in any of the user's conversations.
-- A turn that runs meanwhile raises a `ForgottenError` (this and `PreviewChangedError` are imported from `agent_with_memory`), and its reply is not stored. Send the message again. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`.
+- A turn that runs meanwhile raises a `ForgottenError` (this and `PreviewChangedError` are imported from `agent_with_memory`), and its reply is not stored. Send the message again. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`. A `correct` that meets a `forget` raises the same, and stores nothing. If its fact is deleted already, it raises a `ValueError`.
 - What the user says during a `forget` waits for it, and then raises the same error. A call that waits for 5 seconds raises a `TimeoutError`. This can also happen for about a minute after a process was killed at the wrong moment.
 - `forget` may take 50 seconds, and raises a `TimeoutError` after that. With a local MongoDB that has 2 GB of memory, 30,000 turns took 5 seconds. From about 40,000 turns on, "keep none" ran out of time, and trying again does not help. Keep more of the replies then: with `keep="all"`, 100,000 turns took 14 seconds.
 - `forget_user` has no such limit. It took 18 seconds for 100,000 turns.
 
 What it cannot reach:
 
-- Other messages that say the same. If Alice said it twice and only one of the messages gave the fact, the other one stays, and goes to the model again in its own conversation if its reply stays too. `asked` shows it if its reply is on the list. For now, only `forget_user` deletes a message that gave no fact.
+- Other messages that say the same. If Alice said it twice and only one of the messages gave the fact, the other one stays, and goes to the model again in its own conversation if its reply stays too. `asked` shows it if its reply is on the list, and you can delete it by its id.
 - One checkpoint, if the process of a running turn is killed right after it was written. No one reads it, and the user's next forget deletes it.
 - The database's log, its backups, and the files of a search index until MongoDB cleans them up.
 - What has already left: at the model's provider, in your traces and logs, and in the browser.
 - What the caller sends again. A deleted message is recognised by its id: alone it is refused, and in a longer history it is left out. Without its old id it is a new message. The tool calls and results in a history that you send are not recognised either.
 
 It works only with `memory.saver()`, and any other checkpointer is refused. So LangGraph's own server, which brings its own, is not supported. Threads that a plain `MongoDBSaver` stored are not read: those conversations go on from Memory's messages. The saver uses the collections `checkpoints` and `checkpoint_writes`, so have one Memory collection in a database. It needs transactions, which Atlas and the Docker image used here have, and a single MongoDB server without a replica set does not.
+
+## See and export what is stored
+
+```python
+memory.conversations("alice")  # their names, the one with the latest message first
+memory.failed_extractions("alice")  # messages whose facts were not saved, see below
+```
+
+To hand a user everything that is stored about them, read it through the same calls:
+
+```python
+from dataclasses import asdict
+
+
+def export(user):
+    facts = {}
+    for current in memory.current_facts(user):
+        for fact in memory.fact_history(user, current.id):
+            facts[fact.id] = asdict(fact)
+    conversations = [*memory.conversations(user), None]  # None holds the corrections
+    events = [asdict(e) for c in conversations for e in memory.events(user, c)]
+    return {"events": events, "facts": list(facts.values())}
+
+
+exported = export("alice")  # For JSON: json.dumps(exported, default=str)
+```
+
+The export leaves out:
+
+- Anything but the text of a message. Tool calls and their results, pictures, files, thinking and the summaries of other middleware are only in the LangGraph threads, which you can read with `agent.get_state`.
+- The vectors of facts, the thread key in the user's own document, and the markers of deleted messages, which hold only their ids.
+- What Memory needs to order and match turns: `began` and `answers` on messages, `added`, and `current_since` on facts.
 
 ## When something fails
 
@@ -188,9 +240,8 @@ Two limits:
 If only saving the facts fails, the user still gets the reply, and the message says so. Try it again on its own:
 
 ```python
-for event in memory.events("alice", "fourth"):
-    if event.extraction_failed:
-        remembering.extract("alice", event.id)
+for event in memory.failed_extractions("alice"):
+    remembering.extract("alice", event.id)
 ```
 
 `extract` raises if it fails again. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.

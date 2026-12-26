@@ -112,8 +112,7 @@ class ThreadKeys:
             count = {"$inc": {"writes": 1}}
             if not self._collection.update_one({**_of(user), "key": key}, count).matched_count:
                 raise ForgottenError(
-                    "Something was forgotten while this turn ran, so the turn is not stored. "
-                    "Send the message again."
+                    "Something was forgotten meanwhile, so nothing more was stored. Try again."
                 )
 
         with patience():

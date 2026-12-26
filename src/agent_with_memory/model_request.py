@@ -11,10 +11,19 @@ import html
 from collections.abc import Sequence
 from typing import Any, cast
 
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, trim_messages
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    HumanMessage,
+    SystemMessage,
+    trim_messages,
+)
 
 from agent_with_memory.documents import Fact
 
+# Marks a message in the thread whose turn has begun, which is a message of the user's own. The
+# caller's copy of it has no mark, and neither does what other middleware adds.
+BEGUN = "agent_with_memory_begun"
 # How many messages of the history before the current turn a request carries, at most.
 HISTORY = 40
 INTRO = (
@@ -88,21 +97,24 @@ def _cut(history: list[AnyMessage]) -> list[AnyMessage]:
         include_system=True,
     )
     rest = cast(list[AnyMessage], kept)
-    if not any(isinstance(message, HumanMessage) for message in rest):
+    said = [m for m in older if isinstance(m, HumanMessage)]
+    # A thread that was made again has no marks, and nothing that other middleware added.
+    asked = [m for m in said if BEGUN in m.additional_kwargs] or said
+    if asked and all(message.id != asked[-1].id for message in rest):
         # The last turn alone is longer than that.
-        rest = [*rest, *_question_and_reply(older)]
+        system = [m for m in rest if isinstance(m, SystemMessage)]
+        rest = [*system, *_question_and_reply(older, older.index(asked[-1]))]
     return [*summary, *rest]
 
 
-def _question_and_reply(history: list[AnyMessage]) -> list[AnyMessage]:
+def _question_and_reply(history: list[AnyMessage], question: int) -> list[AnyMessage]:
     """The last turn as a thread that is made again holds it, without its tool calls.
 
-    Empty if it has no question or no reply.
+    `question` is the place of its last question. Empty if it has no reply.
     """
-    asked = [i for i, message in enumerate(history) if isinstance(message, HumanMessage)]
-    if not asked or not is_reply(history[-1]):
+    if not is_reply(history[-1]):
         return []
-    end = begin = asked[-1] + 1
+    end = begin = question + 1
     while begin and isinstance(history[begin - 1], HumanMessage):
         begin -= 1
     return [*history[begin:end], AIMessage(history[-1].text, id=history[-1].id)]

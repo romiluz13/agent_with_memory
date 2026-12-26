@@ -237,6 +237,8 @@ def test_a_forget_between_recall_and_its_receipt_stops_the_turn_before_the_model
     chat: Chat, db: Database[Document]
 ) -> None:
     chat.say("I live in Paris.")
+    chat.use(lambda message, **_: [NewFact(f"Owns book {n}") for n in range(20)])
+    chat.say("Here are twenty books.")  # So that recall searches, which is when this happens.
 
     class Slow(Meanings):
         def embed_query(self, text: str) -> list[float]:
@@ -609,6 +611,7 @@ def test_replies_stay_if_they_are_named_and_all_others_go(chat: Chat) -> None:
 
     forgotten = chat.memory.forget("alice", preview, keep=[sunny.id])
 
+    assert preview.fact
     assert forgotten.facts == (preview.fact.id,)
     assert forgotten.messages == (preview.fact.source,)
     assert sorted(forgotten.replies) == sorted([nice.id, bistro.id, later.id])
@@ -617,6 +620,7 @@ def test_replies_stay_if_they_are_named_and_all_others_go(chat: Chat) -> None:
     asked, reply, again = chat.memory.events("alice", "weather")
     assert (reply, asked.answered_by) == (sunny, sunny.id)
     assert again.answered_by == later.id, "it was answered, so nobody should send it again"
+    assert preview.fact
     assert asked.receipt and [seen.id for seen in asked.receipt.facts] == [preview.fact.id]
     chat.use()
     chat.say("Bye", conversation="weather")
@@ -985,6 +989,7 @@ def test_a_forget_that_cannot_delete_the_old_threads_has_happened_all_the_same(
 
     forgotten = Memory(client[db.name]["memory"]).forget("alice", preview, keep=())
 
+    assert preview.fact
     assert forgotten.facts == (preview.fact.id,)
     [warning] = caplog.records
     assert "next turn" in warning.message

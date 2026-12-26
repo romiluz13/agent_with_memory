@@ -31,8 +31,11 @@ def test_the_readme_code_runs_as_written(db: Database[Document]) -> None:
 
     names["client"].close()
     assert "I live in Paris." in model.requests[1][-1].text
-    assert names["asked"].receipt.search == "text"
+    assert names["asked"].receipt.search == "unused"
     assert [memory.newest for memory in names["asked"].receipt.facts] == [1]
+    assert names["sent"].fact.text == "I live in Paris."
+    assert names["corrected"].text == "I live in Rome, near the station."
+    assert names["exported"]["events"] and names["exported"]["facts"]
     rome, paris = names["rome"], names["paris"]
     assert (rome.text, paris.text) == ("I live in Rome.", "I live in Paris.")
     assert [change.replaced_by for change in paris.changes] == [rome.id, None]

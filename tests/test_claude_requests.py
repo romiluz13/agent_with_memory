@@ -562,8 +562,9 @@ def test_a_change_under_the_same_ids_ends_the_thinking_before_it(
 
 
 def test_two_turns_of_one_run_each_get_their_own_facts(chat: Chat, db: Database[Document]) -> None:
-    chat.use(replies=["ok"] * 12)
-    for thing in ["umbrella", "paella", *(f"pet{n}" for n in range(10))]:
+    chat.use(replies=["ok"] * 22)
+    # More than 20, so that each turn is sent only what fits its own question.
+    for thing in ["umbrella", "paella", *(f"pet{n}" for n in range(20))]:
         chat.say(f"I have a {thing}.", conversation="earlier")
     wait_for_search(db)
     both = threading.Barrier(2, timeout=20)
@@ -660,3 +661,33 @@ def test_text_that_is_a_plain_string_stays_beside_thinking(chat: Chat) -> None:
 
     assert "SIGNED" not in str(claude.sent[0])
     assert "Hi." in str(claude.sent[0])
+
+
+class SpeaksOnce(AgentMiddleware[Any, Any, Any]):
+    """Adds a message as if the user's, before the third call of the model."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        self.calls += 1
+        return {"messages": [HumanMessage("Be brief.")]} if self.calls == 3 else None
+
+
+@pytest.mark.parametrize(
+    "others", [[], [SpeaksOnce()]], ids=["alone", "with a message of other middleware"]
+)
+def test_after_a_long_turn_all_of_its_questions_and_the_reply_are_sent(
+    chat: Chat, others: list[AgentMiddleware[Any, Any, Any]]
+) -> None:
+    calls = [AIMessage("", tool_calls=[{**LOOK_UP.tool_calls[0], "id": str(n)}]) for n in range(25)]
+    chat.use(replies=[*calls, "Booked.", "ok"], tools=[weather], others=others)
+    config: Any = {**chat.memory.config("alice", "first"), "recursion_limit": 200}
+    asked = [HumanMessage("Book Paris."), HumanMessage("For two.")]
+    chat.agent.invoke({"messages": [*asked]}, config)
+
+    chat.say("Change the hotel.")
+
+    sent = [message.text for message in chat.model.requests[-1]]
+    assert sent == ["Book Paris.", "For two.", "Booked.", "Change the hotel."]

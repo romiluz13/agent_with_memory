@@ -29,7 +29,7 @@ All are in `src/agent_with_memory/`. What a developer uses comes first, and `__i
 
 - `memory.py`: `Memory`, all that an application calls. Its public methods are those that the README shows, and a test holds that. What only a turn needs belongs in `Turn`.
 - `middleware.py`: `MemoryMiddleware`, which with `model_request.py` is the only code that knows the shape of a turn and its requests, but for `asked`, which `saver.py` reads. Its first lines tell how a turn goes. `extract` does the last step again for one message. `Extractor` is the callable it takes.
-- `documents.py`: what the collection holds, as dataclasses: `Event`, `Fact`, `NewFact`, `Receipt`.
+- `documents.py`: what the collection holds, as dataclasses: `Event`, `Fact`, `NewFact`, `Receipt`, `Recalled`.
 
 What they are made of:
 
@@ -37,14 +37,14 @@ What they are made of:
 - `turn.py`: `Turn`, what one turn reads and stores. `Memory` makes it from the `Run`, so it holds the user, the conversation and the thread key, and no call can leave one out. For `extract`, which is called outside a run, it is made from the stored message.
 - `search.py`: `Search`, with the search indexes and the hybrid query.
 - `vectors.py`: the two ways to get vectors, `MadeByMongoDB` and `MadeHere`. `Search` uses one of them, or none.
-- `forgetting.py`: `Forgetting`, which finds what goes with a fact and deletes it. For `forget_user` it sets the mark, and has `ThreadKeys` clear until the user is gone.
+- `forgetting.py`: `Forgetting`, which finds what goes with a fact or a message and deletes it. For `forget_user` it sets the mark, and has `ThreadKeys` clear until the user is gone.
 - `thread_keys.py`: `ThreadKeys`, with the transactions, and `Run`, what a run began with. `clear` deletes what a forget leaves: old threads, and everything of a user who is marked. It is here because the saver finishes that too, when it asks for the key of a run.
 - `saver.py`: `ForgettingSaver`, the checkpointer that `memory.saver()` gives. Of messages it knows only their ids, and of a turn only whether it has its reply, which it reads from the middleware's `asked`.
 - `thread_ids.py`: how a thread id names its user and conversation.
 - `time_limits.py`: how long a turn and a forget may wait.
 - `queries.py`: the queries that several of these need. Every query of the package names its user, and a part such as `closed_by` goes into one that does.
 
-One collection holds four kinds of document. An event is one message as it was said, in the field `text`, and its id is the LangChain message id. A user's event also holds the id of its reply and the receipt: what recall chose for it. A fact is one statement about a user, in the field `statement`, with the event it came from, whether it is current, and its changes: each time it was replaced or restored. A marker, of the kind "forgotten", is what stays of a deleted event: its id and its user. A user document, of the kind "user", holds the user's thread key, `threads_left` while old threads are not deleted yet, and `leaving` if the whole user is being forgotten.
+One collection holds four kinds of document. An event is one message as it was said, in the field `text`, and its id is the LangChain message id. A user's event also holds the id of its reply and the receipt: what recall chose for it. A correction is an event of the user too, made by `correct`: its `conversation` is None, and it has no reply and no receipt. A fact is one statement about a user, in the field `statement`, with the event it came from, whether it is current, and its changes: each time it was replaced or restored. A marker, of the kind "forgotten", is what stays of a deleted event: its id and its user. A user document, of the kind "user", holds the user's thread key, `threads_left` while old threads are not deleted yet, and `leaving` if the whole user is being forgotten.
 
 An event has two times. `time` is when it was said, by the clock of the server that stored it, and it never changes. Users see it, and it decides which of two facts is newer. `began` is when the turn began that stored it: for a reply, the turn that gave it, and for a user's message, its last try. It comes from MongoDB's clock, which all servers share, in the read that begins a run. It decides the order of turns, and whether an approval is too old. A fact's `time` is that of its message, and `current_since` is when it last became current.
 
@@ -73,11 +73,13 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - A call that is cancelled or killed in `before_agent` cannot change the thread. Its message goes out with the next one.
 - Recalled text goes into the current user message of the request only. It never enters the graph's messages or state, so it is never checkpointed and no stream mode shows it. What a run has recalled is kept in the middleware, under the run's `Run` and the message that carries the facts, because a graph may run the agent twice at once.
 - Claude refuses a request in which anything before a thinking block has changed. So a request has no thinking from earlier turns, and the thread keeps all of it. The current turn's thinking goes out unchanged while all that goes before the turn's first reply is unchanged: the thread's state holds a digest of the ids and contents. When that changes, the thinking up to then is left out, and what the model thinks later is sent. Thinking blocks that are sent are an unbroken run. Nothing else in a request may change what was already sent in the same turn.
-- A request has at most 40 messages of the history before the current turn, cut before a message of the user, and the current turn whole. A turn begins with the first message in `asked`. A summary of `SummarizationMiddleware` stays, because it stands for all that was cut. If the last turn alone is longer than 40, it is sent as what the user said and its final reply.
+- A request has at most 40 messages of the history before the current turn, cut before a message of the user, and the current turn whole. A turn begins with the first message in `asked`. A summary of `SummarizationMiddleware` stays, because it stands for all that was cut. If the last turn alone is longer than 40, it is sent as what the user said and its final reply. What the user said is told by the mark `BEGUN`, because other middleware adds messages without it.
 - A turn that resumes after a pause reads its facts back once, by the ids in its receipt, also those replaced meanwhile. It never recalls again, because a turn goes on with the request it began with. A fact that no longer exists is left out.
-- Recall gives the 10 current facts that became current last, and 10 that search finds for the message, each once and with the time it was said. The newest are read from the collection, so a fact is there in the next turn without waiting for a search index.
+- Recall gives all current facts if there are 20 or fewer, and then searches nothing and makes no vector for the message. Of more it gives 20: up to 10 that search finds, and the newest for the rest. Each is sent once, with the time it was said. The newest are read from the collection, so a fact is there in the next turn without waiting for a search index. A fact gets its vector when it is stored, also if its user has few.
 - Recall gives facts, never messages. The search indexes read `statement` and `embedding`, and only facts have these fields. Never give another kind of document one of them: with vectors made by MongoDB, whoever uses the package would pay for a vector of each.
 - The search indexes lag. Each search therefore filters by user, kind and currency, fetches more than it needs, and matches the same filter again on the documents as they are now.
+- A search has one time limit for all it does in MongoDB, the second try included. A timeout or a lost connection is a failure like any other. The second try, by words, is for errors: a hang leaves no time for it. An embeddings object is outside the limit.
+- Missing search indexes are logged in the first turn of a process. A turn with nothing to search tries the look once in a process. A search looks as long as it has no answer, and a timeout is none.
 - Search may fail, lack its indexes or lack its vectors. The turn then goes on with what is left: text search if only vectors fail, otherwise the newest. The log and the receipt say so.
 - The receipt is stored when the facts are chosen, before the model is called. It holds ids, places and how search went, never text.
 - Creating indexes is a step of its own. Opening `Memory` never creates one. There are at most two search indexes.
@@ -85,12 +87,18 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - The extractor sees all current facts and proposes; `Turn` decides. A new fact may name several facts to replace. Each is replaced only if it is the same user's, still current, said earlier and not restored since; the others stay as they are.
 - A message has the facts of its last extraction only. The extractor is shown the facts as they were without the message's own. A fact that is found again keeps its id, the others are deleted, and what they replaced is current again. But once one of its facts was replaced or restored, extracting it again changes nothing.
 - An extraction stores its facts and closes the old ones in one transaction, so a crash leaves nothing half done.
+- `correct` makes the user's wording a fact that replaces the one named, whatever the clocks say, if it is current, and otherwise stores nothing. No extractor or model takes part, and `extract` refuses the id of a correction. It has no conversation, so no thread or request holds it as a message.
+- `preview` takes the id of a fact or of a message of the user. A message goes with its facts, by the rule above. The id of a correction does what the id of its fact does, so the wrong fact does not come back. The error for any other id is the same, so it tells nothing of other users.
+- `recalled` reads back the facts of a request by their ids. A deleted one is a gap, never made up.
+- The readers ignore fields that they do not know, also inside a receipt and a change, so make no dataclass from a whole stored document.
+- The export in the README is a loop over the public readers. A new field of an event or a fact must be in it, or be named there as left out.
 - `restore` leaves both facts current. A fact's changes hold ids, never text. They are only ever added to, except that a repeated extraction takes back its own.
 - `NewFact` refuses anything but a text and a tuple of ids, because a model fills it in. One malformed fact fails the whole extraction, and nothing is stored.
 - `fact_history` follows every fact that was replaced, restored or not, and lists each once.
 - A failed extraction, or one that returns a plain string, keeps the reply and marks the user's event. The mark is set before the extractor runs and cleared when the facts are stored, so a crash leaves it too.
 - A turn needs `memory.saver()`. When a run begins, the saver puts a `Run` in LangGraph's config: the user, their thread key, what they have forgotten and the time. The middleware reads it there, and refuses to work without it. A sub-graph keeps the `Run` of its parent. An agent that a tool calls may get its caller's config, so a `Run` counts only for its own thread id and its own Memory: otherwise one user would be sent what another said.
 - Every write of a `Turn` that holds text or a receipt (message, receipt, reply, facts) is a transaction that also changes the user document, and fails if the thread key is no longer the one the run began with. Vectors are made before the transaction, because they can take long.
+- `correct` is such a transaction too, so one that meets a forget stores nothing.
 - A turn changes the user document last in its transaction, because if the process dies, the lock on it blocks the user until MongoDB gives up, after a minute. Other calls wait 5 seconds and raise a `TimeoutError`.
 - A forget changes it first, so that messages wait for it. Otherwise each would make a long forget begin again. It has 50 seconds, because MongoDB ends a transaction after 60. The preview reads all events of the user in one query: one for each conversation is too slow for thousands of them.
 - A forget is one transaction that deletes and changes the thread key. The old threads are out of use from then on. They are deleted afterwards, by the forget, or by the user's next turn or forget if it was killed: `threads_left` on the user document says so. The list of threads is made before the key is read, so a newer thread is never deleted. If the forget cannot delete them it logs a warning, because it has happened.
@@ -98,7 +106,7 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - The saver looks at the key after every write, and deletes what it wrote if the key has changed. If the process is killed in between, a checkpoint stays that no one reads, until the next forget.
 - The preview is made again inside the transaction. A reply that is new since then goes, unless all are kept. More facts than shown refuse the forget, and more messages cannot come without more facts.
 - A reply may repeat a fact if the fact or its message was in its conversation before it, said there or sent there. A reply holds the ids of the messages it answers, because two turns at once may answer one message.
-- When a fact goes only because its message goes, what it had replaced is current again. The fact that replaced a forgotten one is never touched.
+- When a fact goes only because its message goes, what it had replaced is current again, unless a fact that stays has overtaken the deleted one. Then it stays replaced, now by that one, so that history, export and forget still reach it. The fact that replaced a forgotten one is otherwise never touched.
 - `answered_by` keeps the id of a forgotten reply. The message is not a failed one, and nobody should send it again. It is left out of the thread, because it may say again what was forgotten.
 - A message with the id of a marker is refused if it is new, and left out of a history that the caller sends. The saver leaves it out of every checkpoint too, because LangGraph stores a run's input before any hook runs.
 - LangGraph calls sync hooks inline on the async path. Hooks that touch MongoDB or the extractor therefore have an async version that runs in a thread.
@@ -110,6 +118,8 @@ GitHub runs lint, types and all tests on Python 3.12 and 3.15 for each push to `
 There is one seam: a real `create_agent` with the middleware, on a real MongoDB, with a scripted model that keeps the requests it was sent (`tests/conftest.py`). Test what the model was sent, what `Memory` returns and what the raw database holds. When a test claims text is absent, first show that the same scan finds text that is there.
 
 Claude's rules about thinking are checked on what `langchain-anthropic` would send (`Claude` in `tests/test_claude_requests.py`). `tests/test_live_claude.py` asks Claude itself. It costs a little, so it is skipped unless both `ANTHROPIC_API_KEY` and `AGENT_WITH_MEMORY_LIVE=1` are set.
+
+`tests/proxy.py` stands between a client and MongoDB, and hangs or cuts the connection for the command that a test names.
 
 The search indexes are built once and kept between runs. Call `wait_for_search(db)` before a test expects search to find something. A test about a lagging index checks afterwards that the index was still behind, and tries again if it was not.
 

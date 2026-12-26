@@ -1,4 +1,4 @@
-from agent_with_memory.documents import Change, Event, Fact, NewFact, Receipt, Seen
+from agent_with_memory.documents import Change, Event, Fact, NewFact, Recalled, Receipt, Seen
 from agent_with_memory.forgetting import Forgotten, MayRepeat, Preview, PreviewChangedError
 from agent_with_memory.memory import Memory
 from agent_with_memory.middleware import Extractor, MemoryMiddleware
@@ -17,6 +17,7 @@ __all__ = [  # noqa: RUF022, because this is the order in which a reader meets t
     "Event",
     "Receipt",
     "Seen",
+    "Recalled",
     # What deleting takes with it, before and after
     "Preview",
     "MayRepeat",

@@ -41,15 +41,13 @@ from langgraph.types import Command, Overwrite
 
 from agent_with_memory.documents import Event, Fact, NewFact
 from agent_with_memory.memory import Memory
-from agent_with_memory.model_request import for_model, is_reply
+from agent_with_memory.model_request import BEGUN, for_model, is_reply
 from agent_with_memory.saver import NO_TURN
 from agent_with_memory.thread_keys import Run
 from agent_with_memory.turn import Turn
 
 logger = logging.getLogger(__name__)
 
-# Marks a message in the thread whose turn has begun. One that the caller sends again has no mark.
-BEGUN = "agent_with_memory_begun"
 NOTHING_NEW = (
     "There is no new message. If one failed, send it again. But a message that was forgotten is "
     "not stored again under its old id, and a turn that waited for approval cannot go on after "

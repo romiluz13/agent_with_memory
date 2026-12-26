@@ -10,14 +10,24 @@ from pymongo import ASCENDING
 from pymongo.collection import Collection
 from pymongo.errors import DuplicateKeyError
 
-from agent_with_memory.documents import Document, Event, Fact, NewFact, to_event, to_fact
-from agent_with_memory.queries import closed_by, current, newest, own_event
+from agent_with_memory.documents import (
+    Document,
+    Event,
+    Fact,
+    NewFact,
+    Searched,
+    to_event,
+    to_fact,
+)
+from agent_with_memory.queries import closed_by, current, facts_by_id, newest, own_event
 from agent_with_memory.search import Search
 from agent_with_memory.thread_keys import Run, ThreadKeys
 from agent_with_memory.time_limits import patience
 
-# Recall gives this many of the newest facts, and as many again that search finds.
-FACTS = 10
+# Recall gives all current facts up to this many. Of more it gives this many: up to `FOUND` that
+# search finds, and the newest for the rest.
+FACTS = 20
+FOUND = 10
 
 # What makes two messages with the same id the same message.
 SAID = ("_id", "kind", "user", "conversation", "role", "text")
@@ -90,15 +100,21 @@ class Turn:
     def recall(self, asked: Sequence[str]) -> list[Fact]:
         """Choose the facts for the user's messages `asked`, and store the receipt on the last.
 
-        The newest come first, then what search finds for the messages. The newest are read from the
-        collection, because the search indexes lag behind it.
+        The newest come first, then what only search found for the messages. The newest are read
+        from the collection, because the search indexes lag behind it.
         """
         text = "\n".join(self._own_event(id)["text"] for id in asked)
-        latest = newest(self._collection, current(self._user), "current_since", FACTS)
-        found, searched = self._search.find(text, current(self._user), FACTS)
-        newest_places = {document["_id"]: place for place, document in enumerate(latest, 1)}
+        # One more than are sent, to know whether there is anything to search for.
+        latest = newest(self._collection, current(self._user), "current_since", FACTS + 1)
+        found: list[Document] = []
+        searched: Searched = "unused"
+        if len(latest) > FACTS:
+            found, searched = self._search.find(text, current(self._user), FOUND)
+        else:
+            self._search.look()
+        newest_places = {d["_id"]: place for place, d in enumerate(latest[:FACTS], 1)}
         found_places = {document["_id"]: place for place, document in enumerate(found, 1)}
-        chosen = {document["_id"]: document for document in [*latest, *found]}
+        chosen = {document["_id"]: document for document in _choose(latest, found)}
         seen = [
             {"id": id, "newest": newest_places.get(id), "found": found_places.get(id)}
             for id in chosen
@@ -116,9 +132,7 @@ class Turn:
         One that was replaced since is still among them. One that was deleted is not.
         """
         ids = [seen["id"] for seen in self._own_event(message_id)["receipt"]["facts"]]
-        stored = {"_id": {"$in": ids}, "kind": "fact", "user": self._user}
-        found = self._collection.find(stored, {"embedding": 0})
-        facts = {document["_id"]: to_fact(document) for document in found}
+        facts = facts_by_id(self._collection, self._user, ids)
         return [facts[id] for id in ids if id in facts]
 
     def refuse_if_older(self, began: datetime) -> None:
@@ -300,3 +314,11 @@ class Turn:
         """The facts that came from one message, current or not."""
         mine = {"kind": "fact", "user": self._user, "source": message_id}
         return list(self._collection.find(mine))
+
+
+def _choose(latest: Sequence[Document], found: Sequence[Document]) -> list[Document]:
+    """All that was found and the newest to make `FACTS`, those among the newest first."""
+    found_ids = {document["_id"] for document in found}
+    fill = [d["_id"] for d in latest if d["_id"] not in found_ids][: FACTS - len(found)]
+    first = [d for d in latest if d["_id"] in found_ids or d["_id"] in fill]
+    return [*first, *found]

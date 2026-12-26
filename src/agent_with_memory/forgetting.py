@@ -1,4 +1,4 @@
-"""What goes with a fact when its user deletes it. Only `Memory` uses `Forgetting`."""
+"""What goes with a fact or a message when its user deletes it. Only `Memory` uses `Forgetting`."""
 
 import logging
 from collections.abc import Collection as Ids
@@ -33,14 +33,16 @@ class MayRepeat:
 
 @dataclass(frozen=True)
 class Preview:
-    """What deleting a fact takes with it. Show it, then give it to `forget`."""
+    """What deleting a fact or a message takes with it. Show it, then give it to `forget`."""
 
-    fact: Fact
+    id: str  # Of the fact or the message that was asked for.
+    fact: Fact | None  # None if a message was asked for that is not a correction.
     replaced: tuple[Fact, ...]  # Go too: what the fact replaced, what that replaced, and so on.
-    messages: tuple[Event, ...]  # Go too: what the user said that all these facts came from.
+    # Go too: the message that was asked for, or what the user said that all these facts came from.
+    messages: tuple[Event, ...]
     others: tuple[Fact, ...]  # Go too: the other facts from these messages.
     replies: tuple[MayRepeat, ...]  # Go too, apart from those that you name to keep.
-    current_again: tuple[Fact, ...]  # Stay: what was replaced by one of `others`.
+    current_again: tuple[Fact, ...]  # Stay: replaced by a fact that goes, and not overtaken since.
     same_text: tuple[Fact, ...]  # Stay: other current facts that say the same.
     waiting: tuple[str, ...]  # The conversations with a turn that waits for approval. It ends.
 
@@ -60,7 +62,7 @@ class PreviewChangedError(RuntimeError):
 
     def __init__(self, preview: Preview) -> None:
         super().__init__(
-            "More facts or messages belong to this fact now than the preview showed, so nothing "
+            "More facts or messages would go now than the preview showed, so nothing "
             "was deleted. Look at the new preview, in this error's `preview`, and forget again."
         )
         self.preview = preview
@@ -71,30 +73,40 @@ class Forgetting:
         self._collection = collection
         self._keys = keys
 
-    def preview(self, user: str, fact_id: str) -> Preview:
-        return replace(self._what_goes(user, fact_id), waiting=self._keys.waiting(user))
+    def preview(self, user: str, asked: str) -> Preview:
+        return replace(self._what_goes(user, asked), waiting=self._keys.waiting(user))
 
-    def _what_goes(self, user: str, fact_id: str) -> Preview:
+    def _what_goes(self, user: str, asked: str) -> Preview:
+        """`asked` is the id of a fact, or of a message of the user."""
         facts = {"kind": "fact", "user": user}
-        fact = self._collection.find_one({**facts, "_id": fact_id})
+        fact = self._collection.find_one({**facts, "_id": asked})
         if fact is None:
-            raise ValueError(f"User {user!r} has no fact {fact_id!r}.")
-        chain = older = [fact]
+            mine = {"_id": asked, "kind": "event", "user": user, "role": "user"}
+            message = self._collection.find_one(mine)
+            if message is None:
+                raise ValueError(f"User {user!r} has no fact or message {asked!r}.")
+            # A correction goes as its fact does, or the wrong fact would come back.
+            if message["conversation"] is None:
+                fact = self._collection.find_one({**facts, "source": asked})
+        chain = older = [fact] if fact else []
         while older := self._find({**facts, **closed_by(_ids(older))}):
             chain = [*chain, *older]
-        sources = [fact["source"] for fact in chain]
+        sources = [fact["source"] for fact in chain] if fact else [asked]
         messages = self._find({"kind": "event", "user": user, "_id": {"$in": sources}})
         others = self._find({**facts, "source": {"$in": sources}, "_id": {"$nin": _ids(chain)}})
         gone = _ids([*chain, *others])
         stay = {**facts, "_id": {"$nin": gone}}
+        said = [fact["statement"]] if fact else [other["statement"] for other in others]
+        left = self._left_behind(user, _facts([*chain, *others]))
         return Preview(
-            fact=to_fact(fact),
+            id=asked,
+            fact=to_fact(fact) if fact else None,
             replaced=_facts(chain[1:]),
             messages=tuple(map(to_event, messages)),
             others=_facts(others),
             replies=self._may_repeat(user, {*_ids(messages)}, {*gone}),
-            current_again=_facts(self._find({**stay, **closed_by(gone)})),
-            same_text=_facts(self._find({**stay, "current": True, "statement": fact["statement"]})),
+            current_again=_facts(old for old, heir in left if not heir),
+            same_text=_facts(self._find({**stay, "current": True, "statement": {"$in": said}})),
             waiting=(),
         )
 
@@ -152,19 +164,22 @@ class Forgetting:
         # First, unlike in a turn. Otherwise what the user says meanwhile gets in between, and a
         # forget that takes longer than they need for a message would begin again each time.
         self._keys.hold(user)
-        now = self._what_goes(user, shown.fact.id)
+        now = self._what_goes(user, shown.id)
         facts = _facts_that_go(now)
-        # No more messages either: each goes because of a fact that came from it.
+        # No more messages either: one goes only for a fact that came from it, or if asked for.
         if not facts <= _facts_that_go(shown):
-            raise PreviewChangedError(self.preview(user, shown.fact.id))
+            raise PreviewChangedError(self.preview(user, shown.id))
         messages = {message.id for message in now.messages}
         kept = {one.reply.id for one in now.replies if keep == "all" or one.reply.id in keep}
         replies = {one.reply.id for one in now.replies} - kept
         mine = {"user": user}
-        self._collection.update_many(
-            {**mine, "_id": {"$in": [fact.id for fact in now.current_again]}},
-            {"$set": {"current": True}, "$pop": {"changes": 1}},
-        )
+        going = [*([now.fact] if now.fact else []), *now.replaced, *now.others]
+        for old, heir in self._left_behind(user, going):
+            last = f"changes.{len(old['changes']) - 1}.replaced_by"
+            again = {"$set": {"current": True}, "$pop": {"changes": 1}}
+            self._collection.update_one(
+                {**mine, "_id": old["_id"]}, {"$set": {last: heir}} if heir else again
+            )
         self._collection.delete_many({**mine, "kind": "fact", "_id": {"$in": [*facts]}})
         # Only a marker stays, so that nobody can store the message again by sending it again.
         marker = {"_id": "$_id", "kind": "forgotten", "user": "$user"}
@@ -174,6 +189,16 @@ class Forgetting:
         )
         self._keys.change(user)
         return Forgotten(tuple(facts), tuple(messages), tuple(replies), tuple(kept))
+
+    def _left_behind(self, user: str, going: Iterable[Fact]) -> list[tuple[Document, str | None]]:
+        """The facts that stay and were replaced by one that goes, each with its heir if it has one.
+
+        The heir is a fact that stays and has overtaken the one that goes.
+        """
+        gone = {fact.id: fact for fact in going}
+        stay = {"kind": "fact", "user": user, "_id": {"$nin": [*gone]}}
+        found = self._find({**stay, **closed_by([*gone])})
+        return [(old, _heir(old["changes"][-1]["replaced_by"], gone)) for old in found]
 
     def forget_user(self, user: str) -> None:
         with patience():
@@ -187,6 +212,15 @@ class Forgetting:
         return list(self._collection.find(where, {"embedding": 0}).sort("time", ASCENDING))
 
 
+def _heir(id: str, gone: dict[str, Fact]) -> str | None:
+    """Who has the place of the fact `id` once `gone` are deleted. None if nobody has taken it."""
+    while fact := gone.get(id):
+        if fact.current:
+            return None
+        id = fact.changes[-1].replaced_by or ""  # A fact that is not current was replaced last.
+    return id
+
+
 def _was_sent(message: Document, facts: set[str]) -> bool:
     """Whether one of these facts was sent with the message."""
     sent = message["receipt"]["facts"] if "receipt" in message else []
@@ -194,7 +228,8 @@ def _was_sent(message: Document, facts: set[str]) -> bool:
 
 
 def _facts_that_go(preview: Preview) -> set[str]:
-    return {fact.id for fact in (preview.fact, *preview.replaced, *preview.others)}
+    facts = [preview.fact] if preview.fact else []
+    return {fact.id for fact in (*facts, *preview.replaced, *preview.others)}
 
 
 def _ids(documents: Iterable[Document]) -> list[str]:

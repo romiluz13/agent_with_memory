@@ -11,6 +11,8 @@ PATIENCE = 5
 # In seconds. A forget of a long history takes longer than that, and MongoDB ends every transaction
 # after 60.
 LONGEST_FORGET = 50
+# In seconds. All that one search does in MongoDB. After it the turn goes on without.
+SEARCH_PATIENCE = 3
 
 
 @contextmanager
@@ -20,6 +22,13 @@ def patience() -> Iterator[None]:
         "wrote for this user, that is over then."
     )
     with _within(PATIENCE, advice):
+        yield
+
+
+@contextmanager
+def search_patience() -> Iterator[None]:
+    """A MongoDB call in the block raises when the time for all of them is over."""
+    with pymongo.timeout(SEARCH_PATIENCE):
         yield
 
 

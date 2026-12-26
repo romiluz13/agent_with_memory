@@ -6,7 +6,8 @@ from typing import Any, Literal
 
 type Document = dict[str, Any]
 
-# Which searches answered. "unused" means that there was nothing to search for.
+# Which searches answered. "unused" means that there was nothing to search for, or that all the
+# facts were sent.
 Searched = Literal["hybrid", "text", "vector", "unavailable", "unused"]
 
 
@@ -32,16 +33,19 @@ class Receipt:
 
 @dataclass(frozen=True)
 class Event:
-    """One message as it was said. Its id is the LangChain message id."""
+    """One message as it was said. Its id is the LangChain message id.
+
+    A correction is one too. It belongs to no conversation and has no reply.
+    """
 
     id: str
-    conversation: str
+    conversation: str | None
     role: Literal["user", "assistant"]
     text: str
     time: datetime
     extraction_failed: bool  # Also true while its facts are being extracted.
     # The reply's id, also after that reply was forgotten. None for a reply, and for a message whose
-    # turn failed or still runs.
+    # turn failed or still runs, and for a correction.
     answered_by: str | None
     receipt: Receipt | None  # None for a reply, and for a message that recall has not reached.
 
@@ -67,6 +71,18 @@ class Fact:
 
 
 @dataclass(frozen=True)
+class Recalled:
+    """One memory of a receipt, read back: the fact and the message that it came from.
+
+    Both are None if the fact has been deleted since. `seen` still has its id and place.
+    """
+
+    seen: Seen
+    fact: Fact | None
+    source: Event | None
+
+
+@dataclass(frozen=True)
 class NewFact:
     """A fact to store. `replaces` holds the ids of the current facts that it makes untrue."""
 
@@ -86,7 +102,8 @@ class NewFact:
 def to_event(document: Document) -> Event:
     receipt = document.get("receipt")
     if receipt:
-        facts = tuple(Seen(**seen) for seen in receipt["facts"])
+        # Field by field, here and below, because a later version may add one.
+        facts = tuple(Seen(s["id"], s["newest"], s["found"]) for s in receipt["facts"])
         receipt = Receipt(receipt["search"], facts)
     return Event(
         id=document["_id"],
@@ -107,5 +124,5 @@ def to_fact(document: Document) -> Fact:
         source=document["source"],
         time=document["time"],
         current=document["current"],
-        changes=tuple(Change(**change) for change in document["changes"]),
+        changes=tuple(Change(c["time"], c["replaced_by"]) for c in document["changes"]),
     )
