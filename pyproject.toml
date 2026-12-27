@@ -28,10 +28,12 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.mypy]
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "demo"]
+mypy_path = "demo"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["demo"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"

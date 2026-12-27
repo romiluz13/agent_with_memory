@@ -701,13 +701,17 @@ def test_a_search_that_failed_in_a_turn_keeps_no_words_after_the_user_is_forgott
     monkeypatch.setattr("agent_with_memory.search.logger.disabled", True)  # pytest keeps records.
     memory = Memory(db["memory"])
 
+    searched: list[object] = []
+
     def refused(*args: object) -> list[Document]:
+        searched.append(args)
         raise OperationFailure("refused", 13)
 
     monkeypatch.setattr(memory._search, "_run", refused)
     chat = Chat(memory)
     add_facts(chat, *BOOKS, "Owns a last book")  # More than are sent, so that it searches.
     chat.say(f"My boat is {words}.")
+    assert searched, "nothing was searched, so no error could have been kept"
     del chat
     memory.forget_user("alice")
     gc.collect()

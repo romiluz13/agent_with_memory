@@ -12,6 +12,8 @@ docker compose up -d --wait      # start local MongoDB on 127.0.0.1:27017
 uv run ruff check && uv run ruff format --check
 uv run mypy
 uv run pytest                    # needs MongoDB, no API key
+uv run --no-dev demo             # the demo page. It starts a MongoDB of its own
+uv run docs/demo/record.py       # makes the README's recording again, from the running demo
 tests/install.sh                 # installs a tag of a clone into an empty environment, needs MongoDB
 
 # The same on the oldest supported Python. Run it after the above: both use one test database.
@@ -33,7 +35,7 @@ All are in `src/agent_with_memory/`. What a developer uses comes first, and `__i
 - `model_extractor.py`: `ModelExtractor`, the `Extractor` that comes with the package, with the instructions that the model gets. It knows nothing of the database.
 - `documents.py`: what the collection holds, as dataclasses: `Event`, `Fact`, `NewFact`, `Receipt`, `Recalled`.
 - `check.py`: `python -m agent_with_memory.check`, which tells an adopter whether the promises hold on their database, and `check(memory)` behind it. It is not exported from `__init__`, or `python -m` would warn.
-- `raw_look.py`: what the package has to find where a user's text is still stored, `holding` and `places_holding` over it, and `anything_of`. `tests/raw_scan.py` is the tests' own, which scans every collection.
+- `raw_look.py`: what the package has to find where a user's text is still stored, `holding` and over it `places_holding` and the demo's count `documents_holding`, and `anything_of`. `tests/raw_scan.py` is the tests' own, which scans every collection.
 
 What they are made of:
 
@@ -53,6 +55,16 @@ One collection holds four kinds of document. An event is one message as it was s
 An event has two times. `time` is when it was said, by the clock of the server that stored it, and it never changes. Users see it, and it decides which of two facts is newer. `began` is when the turn began that stored it: for a reply, the turn that gave it, and for a user's message, its last try. It comes from MongoDB's clock, which all servers share, in the read that begins a run. It decides the order of turns, and whether an approval is too old. A fact's `time` is that of its message, and `current_since` is when it last became current.
 
 The **thread key** is the key under which a user's LangGraph threads are stored. Every forget changes it. The decision is in `docs/adr/0001-a-saver-of-our-own.md`.
+
+## The demo
+
+`demo/` is one page on the real package with a scripted model and extractor, which `uv run --no-dev demo` starts. It is not in the package, and imports only what `__init__` exports, and the count of `raw_look.py`. Keep it small enough to read: at most 430 lines of Python, one HTML, one CSS and one JS file, no build step, nothing from another host.
+
+- `scripted.py` is the one place that makes the model and the extractor. The model answers from the request that it was sent, so a reply holds a fact only if memory sent it. `actions.py` is what the page can do, `web.py` the HTTP server, `__main__.py` the command.
+- The page keeps no memory of its own: it makes a message's id before it sends it, and reads the whole state again after each action. A turn is read to its end also if its page is gone.
+- The server is on 127.0.0.1, refuses a foreign `Host`, and a POST that lacks its own `Origin` or is not JSON. Text is shown as text.
+- It reads no key and no `MONGODB_URI`, and turns tracing off.
+- `tests/test_demo.py` tests it over HTTP. The journeys in a browser are not part of `uv run pytest`.
 
 ## Rules the tests hold
 

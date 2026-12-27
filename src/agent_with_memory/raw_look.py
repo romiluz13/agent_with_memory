@@ -1,9 +1,9 @@
 """Where a user's text is still stored, seen in the raw documents and not as the package reads them.
 
-For now `check` asks it whether what it had forgotten is gone.
+`check` asks it whether what it had forgotten is gone, and the demo counts with it.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import bson
 from pymongo import ReadPreference
@@ -16,6 +16,15 @@ from agent_with_memory.thread_keys import CHECKPOINTS, WRITES
 def places_holding(memory: Memory, user: str, text: str) -> set[str]:
     """Every "collection.field" of this user whose raw value holds the text. See `holding`."""
     return {place for place, _ in holding(memory, user, text)}
+
+
+def documents_holding(memory: Memory, user: str, texts: Iterable[str]) -> dict[str, int]:
+    """How many documents of each collection that `holding` reads hold one of these texts."""
+    words = (text for text in texts if text.strip())  # `holding` finds an empty one everywhere.
+    found = {(place, id) for text in words for place, id in holding(memory, user, text)}
+    documents = {(place.rsplit(".", 1)[0], id) for place, id in found}
+    names = (memory._collection.name, CHECKPOINTS, WRITES)
+    return {name: sum(where == name for where, _ in documents) for name in names}
 
 
 def anything_of(memory: Memory, user: str) -> bool:

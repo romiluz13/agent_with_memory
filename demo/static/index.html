@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>agent_with_memory demo</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/page.css">
+<script type="module" src="/page.js"></script>
+</head>
+<body data-view="talk">
+<header>
+  <div>
+    <h1>agent_with_memory <span>demo</span></h1>
+    <p id="notice">Reading what is remembered…</p>
+  </div>
+  <div id="over"><button type="button" id="start-over" class="quiet">Start over</button></div>
+</header>
+
+<div id="trouble" role="alert" hidden><p></p><button type="button">Try again</button></div>
+
+<nav aria-label="What to show">
+  <button type="button" data-view="talk" aria-pressed="true">Conversation</button>
+  <button type="button" data-view="memory" aria-pressed="false">Remembered <b id="how-many"></b></button>
+</nav>
+
+<main>
+  <section id="talk" aria-label="Conversation">
+    <div id="conversations"></div>
+    <div id="turns" tabindex="-1"><p class="empty">Reading what is remembered…</p></div>
+    <div id="composer">
+      <div id="next"></div>
+      <form id="say">
+        <label for="text" class="unseen">Your message</label>
+        <input id="text" autocomplete="off" maxlength="300" placeholder="Say something about yourself">
+        <button type="submit">Send</button>
+      </form>
+      <div id="extras">
+        <details id="more">
+          <summary>More sentences</summary>
+          <div id="suggestions"></div>
+        </details>
+        <details id="failures">
+          <summary>Try a failure</summary>
+          <label class="fail">For your next message
+            <select id="fail">
+              <option value="">all works</option>
+              <option value="reply">make the reply fail</option>
+              <option value="save">make saving the fact fail</option>
+            </select>
+          </label>
+        </details>
+      </div>
+      <p id="rule"></p>
+    </div>
+  </section>
+
+  <section id="memory" aria-labelledby="memory-title">
+    <h2 id="memory-title" tabindex="-1">What is remembered</h2>
+    <p id="how-full"></p>
+    <div id="facts"></div>
+  </section>
+</main>
+<p id="said" class="unseen" aria-live="polite"></p>
+</body>
+</html>

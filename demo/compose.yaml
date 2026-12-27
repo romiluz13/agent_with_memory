@@ -1,0 +1,9 @@
+services:
+  mongodb:
+    image: mongodb/mongodb-atlas-local:9.0.9
+    hostname: mongodb
+    ports:
+      - "127.0.0.1::27017" # A port that Docker chooses, so that nothing on 27017 is in the way.
+    mem_limit: 2g
+    ulimits:
+      nofile: 64000 # Docker's usual 1024 is too few: mongod aborts when it runs out

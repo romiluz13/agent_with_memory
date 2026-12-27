@@ -101,6 +101,17 @@ def test_every_promise_passes_on_a_healthy_setup_and_the_check_leaves_no_trace(
     assert "files that other middleware or tools write" in printed
 
 
+def test_a_check_called_from_python_leaves_the_apps_search_as_it_was(
+    db: Database[Document], capsys: pytest.CaptureFixture[str]
+) -> None:
+    memory = used(db)
+    before = dict(vars(memory._search))
+
+    run(memory, capsys)
+
+    assert vars(memory._search) == before, "the app's object would go on noting its errors"
+
+
 def test_the_scan_names_every_place_of_one_user_that_holds_a_text(
     db: Database[Document],
 ) -> None:

@@ -4,6 +4,28 @@ Memory for [LangChain](https://docs.langchain.com/oss/python/langchain/agents) a
 
 > Version 2 is under construction on this branch. What is described here works and is tested with scripted models. It has not been run with a real one yet, and neither have the instructions of the extractor that comes with it. Version 1 is at the tag `v1`.
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo/still.png">
+  <img src="docs/demo/demo.gif" width="900" alt="The demo page. A sentence is saved as a fact, wrongly on purpose. A new conversation is sent that fact and shows that it used it. The user corrects it in their own words, looks at the database documents that forgetting it would delete, and forgets it: their number falls from 15 to 0. Asked again, the agent no longer gets the fact. The replies are scripted.">
+</picture>
+
+## See it first
+
+With Docker and [uv](https://docs.astral.sh/uv/), and no API key, in a clone of this repository:
+
+```bash
+uv run --no-dev demo
+```
+
+It starts a MongoDB of its own and prints the address of one page. There you say something about yourself, meet it in another conversation, correct it, and forget it, with a count from the raw database before and after. **The replies and what counts as a fact are scripted; storing, recalling, correcting and deleting are real.** You can type anything. A message that begins with "I" or "My" is saved as one fact, unless it is a question.
+
+The first start downloads MongoDB's image, about 640 MB, which takes 2.1 GB on disk. To remove everything, stop the demo, then:
+
+```bash
+docker compose -p agent-with-memory-demo down -v
+docker image rm mongodb/mongodb-atlas-local:9.0.9
+```
+
 ## Use it in your agent
 
 Install it, with the integration of your model:
