@@ -24,11 +24,11 @@ class Proxy:
         self.uri = f"mongodb://127.0.0.1:{self._listener.getsockname()[1]}/?directConnection=true"
         self.failed = 0
         self._trigger: bytes | None = None
-        self._cut = False
+        self._cut = self._once = False
         self._over = Event()
 
-    def fail(self, trigger: bytes, *, cut: bool = False) -> None:
-        self._trigger, self._cut = trigger, cut
+    def fail(self, trigger: bytes, *, cut: bool = False, once: bool = False) -> None:
+        self._trigger, self._cut, self._once = trigger, cut, once
 
     def __enter__(self) -> Self:
         Thread(target=self._accept, daemon=True).start()
@@ -56,6 +56,8 @@ class Proxy:
             while data := source.recv(65536):
                 if commands and self._trigger is not None and self._trigger in data:
                     self.failed += 1
+                    if self._once:
+                        self._trigger = None
                     if not self._cut:
                         self._over.wait(HANG_SECONDS)
                     target.shutdown(socket.SHUT_RDWR)

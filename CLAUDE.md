@@ -32,7 +32,8 @@ All are in `src/agent_with_memory/`. What a developer uses comes first, and `__i
 - `middleware.py`: `UserMemoryMiddleware`, which with `model_request.py` is the only code that knows the shape of a turn and its requests, but for `asked`, which `saver.py` reads. Its first lines tell how a turn goes. `extract` does the last step again for one message. `Extractor` is the callable it takes.
 - `model_extractor.py`: `ModelExtractor`, the `Extractor` that comes with the package, with the instructions that the model gets. It knows nothing of the database.
 - `documents.py`: what the collection holds, as dataclasses: `Event`, `Fact`, `NewFact`, `Receipt`, `Recalled`.
-- `check.py`: `python -m agent_with_memory.check`, which tells an adopter whether the promises hold on their database, and `check(memory)` behind it. It is not exported from `__init__`, or `python -m` would warn. `places_holding` in it is what the package has to find where a user's text is still stored; `tests/raw_scan.py` is the tests' own, which scans every collection.
+- `check.py`: `python -m agent_with_memory.check`, which tells an adopter whether the promises hold on their database, and `check(memory)` behind it. It is not exported from `__init__`, or `python -m` would warn.
+- `raw_look.py`: what the package has to find where a user's text is still stored, `holding` and `places_holding` over it, and `anything_of`. `tests/raw_scan.py` is the tests' own, which scans every collection.
 
 What they are made of:
 
@@ -115,7 +116,9 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - When a fact goes only because its message goes, what it had replaced is current again, unless a fact that stays has overtaken the deleted one. Then it stays replaced, now by that one, so that history, export and forget still reach it. The fact that replaced a forgotten one is otherwise never touched.
 - `answered_by` keeps the id of a forgotten reply. The message is not a failed one, and nobody should send it again. It is left out of the thread, because it may say again what was forgotten.
 - A message with the id of a marker is refused if it is new, and left out of a history that the caller sends. The saver leaves it out of every checkpoint too, because LangGraph stores a run's input before any hook runs.
-- `check` says PASS only for what it saw. A promise whose proof needs another one, such as a second user who gets nothing of the first, is UNKNOWN if that one did not pass. It prints no text and no user of the application, and of an error that is not ours only the type.
+- `check` says PASS only for what it saw. A promise whose proof needs another one, such as a second user who gets nothing of the first, is UNKNOWN if that one did not pass. It prints no text and no user of the application, and of an error that is not ours only the type, and MongoDB's `codeName` for it.
+- No object of the running application keeps an error: its traceback holds the words of a turn, also after `forget_user`.
+- The `check` command advises to delete a search index only if it FAILED or keeps not finding the fact, never for an error of a search.
 - Only a name that is wholly of the check's own form is one of its users: the prefix, 12 hex digits, `-a` or `-b`. A user of the application may begin the same way.
 - `check` asks each search index alone, so that a hit of one does not hide that the other finds nothing.
 - No way out of the `check` command gives 0 without all its verdicts.

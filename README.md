@@ -260,9 +260,9 @@ It prints a line for each promise: `PASS`, `FAIL`, or `UNKNOWN` for what it coul
 | 1 | a promise failed |
 | 2 | the command was called wrongly, your `Memory` could not be loaded, or your code ended the program |
 | 3 | nothing failed, but something is unknown |
-| 130, 143 | stopped by Ctrl-C or `SIGTERM`: the turn that ran was ended and its users removed |
+| 130, 143 | stopped by Ctrl-C or `SIGTERM`: the turn that ran was ended, and its users are removed if the `cleanup` line says so |
 
-A second Ctrl-C or `SIGTERM` ends the command at once, and its users stay until a later check.
+A second signal, Ctrl-C or `SIGTERM`, ends the command at once, and its users stay until a later check.
 
 Only the calls to MongoDB have a time limit. Give your embeddings client a timeout, or one that hangs stops the check for good.
 

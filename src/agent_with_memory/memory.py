@@ -30,7 +30,7 @@ from agent_with_memory.time_limits import patience
 from agent_with_memory.turn import Turn
 
 # The indexes of the collection, but for those of search. `check` looks for them.
-KEYS = (
+INDEX_KEYS = (
     [("user", 1), ("kind", 1), ("current", 1), ("current_since", -1), ("_id", -1)],
     [("changes.replaced_by", 1)],
     [("source", 1)],
@@ -64,7 +64,7 @@ class Memory:
         Call it once when you deploy, not in every process. Memory works without it, but then recall
         gives only the newest facts, and slows down as the collection grows.
         """
-        for keys in KEYS:
+        for keys in INDEX_KEYS:
             self._collection.create_index(keys)
         self._search.create_indexes(timeout)
 

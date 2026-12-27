@@ -22,16 +22,18 @@ from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import START, MessagesState, StateGraph
 from langsmith import Client, tracing_context
+from proxy import Proxy
 from pymongo import MongoClient
 from pymongo.database import Database
-from pymongo.errors import AutoReconnect, OperationFailure
+from pymongo.errors import AutoReconnect, ExecutionTimeout, OperationFailure, PyMongoError
 from pymongo.operations import SearchIndexModel
 
 import agent_with_memory
 from agent_with_memory import Fact, Forgotten, Memory, Preview
-from agent_with_memory.check import check, places_holding
+from agent_with_memory.check import check
 from agent_with_memory.documents import to_fact
-from agent_with_memory.memory import KEYS
+from agent_with_memory.memory import INDEX_KEYS
+from agent_with_memory.raw_look import places_holding
 from agent_with_memory.search import Search
 from agent_with_memory.thread_ids import make_thread_id
 from agent_with_memory.thread_keys import ThreadKeys
@@ -247,6 +249,17 @@ def an_index_is(**option: Any) -> Break:
     return patched
 
 
+def no_old_thread_is_deleted(memory: Memory, patch: pytest.MonkeyPatch) -> None:
+    """Without an error, at the forget and at the second try."""
+    clear = ThreadKeys.clear
+
+    def nothing(keys: ThreadKeys, user: str) -> None:
+        if not only_for_the_checks_users(user) or keys.is_leaving(user):
+            clear(keys, user)
+
+    patch.setattr(ThreadKeys, "clear", nothing)
+
+
 def the_database_refuses_the_search(memory: Memory, patch: pytest.MonkeyPatch) -> None:
     patch.setattr(memory._search, "_run", refused)
 
@@ -346,6 +359,7 @@ def a_user_cannot_be_removed(memory: Memory, patch: pytest.MonkeyPatch) -> None:
         ("second-user", a_second_user_is_sent_what_is_not_shown),
         ("replaced", the_new_fact_is_not_sent),
         ("forgotten", a_forget_leaves(in_a_checkpoint)),
+        ("forgotten", no_old_thread_is_deleted),
         ("forgotten", a_forget_leaves(in_a_fact, replaced=True)),
         ("forgotten", a_forget_leaves(in_an_event)),
         ("forgotten", a_forget_leaves(in_a_fact)),
@@ -422,12 +436,14 @@ def test_one_dropped_connection_leaves_no_user_of_the_check_behind(
         assert "more than 10 minutes later removes" in detail and "Paris" not in printed
 
 
+# A delete is advised only where it can help: the index is healthy, or still answers, elsewhere.
 @pytest.mark.parametrize(
     ("status", "advice"),
     [
-        ("DOES_NOT_EXIST", "memory.create_indexes() makes it"),
-        ("FAILED", "delete it, then call memory.create_indexes()"),
-        ("STALE", "delete it, then call memory.create_indexes()"),
+        ("DOES_NOT_EXIST", ["memory.create_indexes() makes it"]),
+        ("DELETING", ["wait until it is gone, then call memory.create_indexes()"]),
+        ("FAILED", ["look at the index's definition, then delete it", "old facts are not found"]),
+        ("STALE", ["It still answers", "disk space", "the log of the search process"]),
     ],
 )
 def test_a_line_about_a_search_index_says_what_to_do(
@@ -435,17 +451,84 @@ def test_a_line_about_a_search_index_says_what_to_do(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     status: str,
-    advice: str,
+    advice: list[str],
 ) -> None:
     memory = used(db)
     a_search_index_is(status)(memory, monkeypatch)
 
     _, _, printed = run(memory, capsys)
 
-    assert advice in lines(printed)["indexes"][1], printed
+    detail = lines(printed)["indexes"][1]
+    assert all(part in detail for part in advice), printed
+    assert ("delete it" in detail) == (status == "FAILED"), printed
 
 
-@pytest.mark.parametrize(("kind", "other"), [("text", "vector"), ("vector", "text")])
+@pytest.mark.parametrize(
+    ("error", "verdict", "says"),
+    [
+        (AutoReconnect("Paris"), "UNKNOWN", "no answer in time: run the check again"),
+        # A time limit of the server, which the driver raises as another error.
+        (ExecutionTimeout("Paris", 50), "UNKNOWN", "no answer in time: run the check again"),
+        (OperationFailure("Paris", 50), "UNKNOWN", "no answer in time: run the check again"),
+        (
+            OperationFailure("Paris", 13, {"codeName": "Unauthorized"}),
+            "FAIL",
+            "OperationFailure, Unauthorized. The user may not be allowed to search, or the index "
+            "has another definition",
+        ),
+    ],
+)
+def test_an_error_of_a_search_never_advises_a_delete(
+    db: Database[Document],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    error: PyMongoError,
+    verdict: str,
+    says: str,
+) -> None:
+    memory = used(db)
+
+    def raises(*args: object) -> list[Document]:
+        raise error
+
+    monkeypatch.setattr(Search, "_run", raises)
+
+    _, _, printed = run(memory, capsys)
+
+    said, detail = lines(printed)["search"]
+    assert (said, says in detail) == (verdict, True), printed
+    assert "delete it" not in printed and "Paris" not in printed
+
+
+def test_only_the_last_search_decides(
+    db: Database[Document],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refused once, as while the search process restarts, and then behind, which is lag."""
+    monkeypatch.setattr("agent_with_memory.check.SEARCH_WAIT", 1)
+    memory = used(db)
+    calls: list[object] = []
+
+    def refused_once(*args: object) -> list[Document]:
+        calls.append(args)
+        if len(calls) == 1:
+            raise OperationFailure("Paris", 13, {"codeName": "Unauthorized"})
+        return []
+
+    monkeypatch.setattr(Search, "_run", refused_once)
+
+    _, _, printed = run(memory, capsys)
+
+    verdict, detail = lines(printed)["search"]
+    assert verdict == "UNKNOWN" and "OperationFailure" not in detail, printed
+
+
+# The text index finds nothing, which may be lag. The vector index refuses another field.
+@pytest.mark.parametrize(
+    ("kind", "other", "expected"),
+    [("text", "vector", "UNKNOWN"), ("vector", "text", "FAIL")],
+)
 def test_each_search_index_is_asked_alone(
     db: Database[Document],
     client: MongoClient[Document],
@@ -453,6 +536,7 @@ def test_each_search_index_is_asked_alone(
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
     other: str,
+    expected: str,
 ) -> None:
     """One index reads another field than the facts have, and the other one is right."""
     monkeypatch.setattr("agent_with_memory.check.SEARCH_WAIT", 4)
@@ -472,7 +556,7 @@ def test_each_search_index_is_asked_alone(
     wrong["memory"].create_search_index(SearchIndexModel(text, "memory_text"))
     vector = SearchIndexModel({"fields": meanings}, "memory_vector", "vectorSearch")
     wrong["memory"].create_search_index(vector)
-    for keys in KEYS:
+    for keys in INDEX_KEYS:
         wrong["memory"].create_index(keys)
     wait_until(lambda: all(i["queryable"] for i in wrong["memory"].list_search_indexes()))
     try:
@@ -482,8 +566,88 @@ def test_each_search_index_is_asked_alone(
 
     assert verdicts["indexes"] == "PASS", printed
     detail = lines(printed)["search"][1]
-    assert verdicts["search"] != "PASS", printed
+    assert verdicts["search"] == expected, printed
     assert f"memory_{kind}" in detail and f"memory_{other}" not in detail, printed
+
+
+def test_a_silent_connection_in_the_clean_up_is_tried_once_more(
+    db: Database[Document],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_with_memory.check.LIMIT", 6)  # So a try has 3 seconds.
+    monkeypatch.setattr("proxy.HANG_SECONDS", 60)  # Longer than the whole step may take.
+    with Proxy() as proxy, MongoClient[Document](proxy.uri) as client:
+        memory = Memory(client[db.name]["memory"])
+        used(db)
+        forget_user, calls = memory.forget_user, list[str]()
+
+        def silent(user: str) -> None:
+            if user not in calls:  # The first try of each user, so the step has to hold two.
+                # A thread to delete, which `forgotten` leaves only one of the two users.
+                thread = json.dumps([user, "left"]) + str(ObjectId())
+                db["checkpoints"].insert_one({"thread_id": thread})
+                # The threads' delete, which unlike most of a forget has no time limit of its own.
+                proxy.fail(b"delete\x00\x0c\x00\x00\x00checkpoints\x00", once=True)
+            calls.append(user)
+            forget_user(user)
+
+        monkeypatch.setattr(memory, "forget_user", silent)
+        started = time.monotonic()
+
+        _, verdicts, printed = run(memory, capsys)
+
+        assert time.monotonic() - started < 40, "a try waited for as long as the connection hung"
+        assert proxy.failed == 2
+        assert verdicts["cleanup"] == "PASS", printed
+        assert [*db["memory"].find({"user": {"$in": calls}})] == []
+
+
+def test_a_clean_up_that_never_gets_an_answer_names_no_private_error(
+    db: Database[Document],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    memory = used(db)
+
+    class _Private(AutoReconnect):
+        pass
+
+    def never(user: str) -> None:
+        raise _Private("Paris")
+
+    monkeypatch.setattr(memory, "forget_user", never)
+
+    _, _, printed = run(memory, capsys)
+
+    verdict, detail = lines(printed)["cleanup"]
+    assert verdict == "FAIL" and detail.startswith("no answer in time. "), printed
+    assert "_Private" not in printed and "Paris" not in printed
+
+
+@pytest.mark.parametrize("stays", ["threads", "the user's document"])
+def test_what_the_clean_up_leaves_is_a_fail(
+    db: Database[Document],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    stays: str,
+) -> None:
+    memory = used(db)
+
+    forget_user = memory.forget_user
+
+    def leaves(user: str) -> None:
+        if stays == "threads":
+            memory._collection.delete_many({"$or": [{"user": user}, {"_id": {"user": user}}]})
+        else:
+            forget_user(user)
+            memory._collection.insert_one({"_id": {"user": user}})
+
+    monkeypatch.setattr(memory, "forget_user", leaves)
+
+    _, verdicts, printed = run(memory, capsys)
+
+    assert verdicts["cleanup"] == "FAIL", printed
 
 
 def test_without_mongodb_it_says_so_in_seconds_and_tries_nothing_else(
@@ -638,6 +802,7 @@ def the_scan_cannot_read_the_checkpoints(memory: Memory, patch: pytest.MonkeyPat
         ("recall", the_turn_times_out, "no answer in time"),
         ("recall", saving_a_fact_fails_once, "failed once"),
         ("search", the_index_lags, "memory_text did not find the fact within 0.5 seconds"),
+        ("search", the_index_lags, "look at the index's definition, then delete it"),
         ("forgotten", the_scan_cannot_read_the_checkpoints, "proves nothing"),
         ("forgotten", the_connection_drops_once_after_a_forget, "only at a second try"),
         ("forgotten", checkpoints_cannot_be_reached, "no answer in time"),
@@ -865,7 +1030,7 @@ class Interrupt(monitoring.CommandListener):
             if self.seen == int(os.environ.get("QUIT_AT", 0)):
                 sys.exit()
             if self.seen == int(os.environ.get("AGAIN_AT", 0)):
-                os.kill(os.getpid(), int(os.environ["SIGNAL"]))
+                os.kill(os.getpid(), int(os.environ["AGAIN"]))
             if self.seen == int(os.environ.get("SIGNAL_AT", 0)):
                 with open("sessions.json", "w") as file:
                     json.dump(sorted(self.sessions), file)
@@ -1020,16 +1185,17 @@ def test_a_check_that_is_interrupted_removes_its_users(
     assert memory.conversations("alice") == ["first"]
 
 
-@pytest.mark.parametrize("interrupt", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("second", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("first", [signal.SIGTERM, signal.SIGINT])
 def test_a_second_signal_ends_the_command_at_once(
-    db: Database[Document], app: Path, interrupt: int
+    db: Database[Document], app: Path, first: int, second: int
 ) -> None:
     used(db)
-    number = str(int(interrupt))
+    signals = {"SIGNAL": str(int(first)), "AGAIN": str(int(second))}
 
-    done = command(app, db.name, "myapp.memory:ready", SIGNAL=number, SIGNAL_AT="1", AGAIN_AT="2")
+    done = command(app, db.name, "myapp.memory:ready", SIGNAL_AT="1", AGAIN_AT="2", **signals)
 
-    assert done.returncode == -interrupt, done.stdout + done.stderr
+    assert done.returncode == -second, done.stdout + done.stderr
     assert "cleanup" not in lines(done.stdout)
 
 

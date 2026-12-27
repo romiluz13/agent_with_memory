@@ -20,7 +20,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import bson
 import pymongo
 from bson import ObjectId, Regex
 from langchain.agents import create_agent
@@ -33,11 +32,12 @@ from pymongo import ReadPreference
 from pymongo.errors import ConnectionFailure, OperationFailure, PyMongoError
 
 from agent_with_memory import search
-from agent_with_memory.documents import Fact, NewFact
-from agent_with_memory.memory import KEYS, Memory
+from agent_with_memory.documents import Document, Fact, NewFact
+from agent_with_memory.memory import INDEX_KEYS, Memory
 from agent_with_memory.middleware import UserMemoryMiddleware
 from agent_with_memory.queries import current
-from agent_with_memory.thread_ids import own_id, owner, threads_of
+from agent_with_memory.raw_look import anything_of, places_holding
+from agent_with_memory.thread_ids import own_id, owner
 from agent_with_memory.thread_keys import CHECKPOINTS, WRITES, ForgottenError
 from agent_with_memory.vectors import MadeHere
 
@@ -54,16 +54,26 @@ SEARCH_WAIT = 10  # Seconds for the search indexes to find a fact, shared betwee
 NEW_USERS_FOR = 20  # Seconds in which the deletes of one more user are begun.
 # A check's user this old was left by one that was killed.
 LEFT_BEHIND = timedelta(minutes=10)
+# What to do about a search index that may have another definition than ours.
+REMAKE = (
+    "look at the index's definition, then delete it and call memory.create_indexes(): until it "
+    "is built, old facts are not found"
+)
+ADVICE = {
+    "DOES_NOT_EXIST": "memory.create_indexes() makes it",
+    "DELETING": "wait until it is gone, then call memory.create_indexes()",
+    "FAILED": REMAKE,
+    "STALE": "It still answers: look at the disk space and the log of the search process",
+}
 # The signals that asked the command to stop. It ends the turn that runs, and removes its users.
 # An exception from a signal can arrive inside LangGraph's threads, and then Python never exits.
 SIGNALS: list[int] = []
 
 QUESTION = "What is my boat called?"
-NOT_TRIED = (
+# The last lines of every check.
+LIMITS = (
     "Not tried: your agent with its tools, model and extractor, because the model and extractor of "
-    "these turns were scripted; turns at once, approvals, and recall among more than 20 facts."
-)
-CANNOT_SEE = (
+    "these turns were scripted; turns at once, approvals, and recall among more than 20 facts.\n"
     "Cannot be seen from here: the oplog, backups, the search indexes' own files, traces, the "
     "model and embedding providers, other collections, files that other middleware or tools "
     "write, and the one unmarked checkpoint of a run that was killed."
@@ -104,15 +114,13 @@ class _Check:
     def __init__(self, memory: Memory) -> None:
         self.memory = memory
         self.collection = memory._collection
-        self.database = self.collection.database.with_options(
-            read_preference=ReadPreference.PRIMARY
-        )
+        primary = ReadPreference.PRIMARY
+        self.database = self.collection.database.with_options(read_preference=primary)
         own = PREFIX + secrets.token_hex(6)
         self.alice, self.bob = f"{own}-a", f"{own}-b"
         # Words that are nowhere else, so that finding one means finding what these turns said.
         self.old, self.new = ("zq" + secrets.token_hex(6) for _ in range(2))
-        self.passed: set[str] = set()
-        self.verdicts: set[str] = set()
+        self.passed, self.verdicts = set[str](), set[str]()
         self.model = _Model()
         self.middleware = UserMemoryMiddleware(memory, _extractor)
 
@@ -165,7 +173,7 @@ class _Check:
             for index in self.collection.index_information().values()
             if not index.get("hidden") and "partialFilterExpression" not in index
         ]
-        if missing := [keys for keys in KEYS if keys not in usable]:
+        if missing := [keys for keys in INDEX_KEYS if keys not in usable]:
             fields = "; ".join(", ".join(field for field, _ in keys) for keys in missing)
             raise _Failed(f"no index on {fields}. memory.create_indexes() makes them")
         self.search_indexes()
@@ -177,13 +185,8 @@ class _Check:
         for kind in sorted(self.memory._search._kinds):
             name = search.INDEXES[kind]
             index = found.get(name, {"status": "DOES_NOT_EXIST"})
-            if index["status"] == "DOES_NOT_EXIST":
-                raise _Failed(f"there is no search index {name}: memory.create_indexes() makes it")
-            if index["status"] in ("DELETING", "FAILED", "STALE"):
-                raise _Failed(
-                    f"search index {name} is {index['status']}: delete it, then call "
-                    "memory.create_indexes()"
-                )
+            if advice := ADVICE.get(index["status"]):
+                raise _Failed(f"search index {name} is {index['status']}. {advice}")
             if not index["queryable"]:
                 building.append(f"{name} is {index['status']}")
         if building:
@@ -207,11 +210,8 @@ class _Check:
             done += 1
         if left := self.collection.count_documents(unfinished):
             raise _Unknown(f"finished {done}, {left} left: run the check again")
-        return (
-            f"finished the delete of {_count(done, 'user')}"
-            if done
-            else "none were left unfinished"
-        )
+        finished = f"finished the delete of {_count(done, 'user')}"
+        return finished if done else "none were left unfinished"
 
     def threads(self) -> str:
         """No stored thread is out of reach of a forget."""
@@ -235,11 +235,9 @@ class _Check:
                 "nothing that your app stored is here. Is this its database? Have one turn of "
                 "your own agent first"
             )
-        others = kinds.count("other")
+        keyed, others = _count(kinds.count("keyed"), "thread"), kinds.count("other")
         note = f". Not ours, and out of `forget`'s reach: {_count(others, 'other thread')}"
-        return f"{_count(kinds.count('keyed'), 'thread')} under a thread key" + (
-            note if others else ""
-        )
+        return f"{keyed} under a thread key{note if others else ''}"
 
     def recall(self) -> str:
         self.saver = self.memory.saver()
@@ -279,58 +277,66 @@ class _Check:
             raise _Unknown("not tried: no fact of the check was stored")
         fact, engine = facts[0], self.memory._search
         no_vector = {"_id": fact.id, "embedding": {"$exists": False}}
-        if isinstance(engine._vectors, MadeHere) and self.collection.find_one(
-            no_vector, {"_id": 1}
-        ):
+        if isinstance(engine._vectors, MadeHere) and self.collection.find_one(no_vector):
             raise _Failed(
                 "a fact was stored without a vector: your embeddings object failed. If that was "
                 "once, run the check again"
             )
-        kinds, unsure = sorted(engine._kinds), []
-        for kind in kinds:
-            try:
-                self.search_alone(kind, fact, SEARCH_WAIT / len(kinds))
-            except _Unknown as found:  # The other index may still fail.
-                unsure.append(str(found))
+        kinds = sorted(engine._kinds)
+        # Each index is asked before any is unsure, because the next one may still fail.
+        unsure = [
+            why for k in kinds if (why := self.search_alone(k, fact, SEARCH_WAIT / len(kinds)))
+        ]
         if unsure:
             raise _Unknown(". ".join(dict.fromkeys(unsure)))  # "interrupted" once.
-        return "a search found the fact, by words" + (
-            " and by meaning" if "vector" in kinds else ""
-        )
+        return "a search found the fact, by words" + " and by meaning" * ("vector" in kinds)
 
-    def search_alone(self, kind: str, fact: Fact, wait: float) -> None:
-        """With one index, because a hit of the other would hide that this one finds nothing."""
+    def search_alone(self, kind: str, fact: Fact, wait: float) -> str | None:
+        """With one index, because a hit of the other would hide that this one finds nothing.
+
+        Returns why it is unknown whether this one finds the fact, or None if it did.
+        """
         engine = copy.copy(self.memory._search)
-        engine._kinds, engine._missing, engine.error = {kind}, set(), None
+        engine._kinds, engine._missing = {kind}, set()
+        run, errors = engine._run, list[PyMongoError]()
+
+        def noting(*args: Any) -> list[Document]:  # On the copy: the app's object keeps no error.
+            try:
+                return run(*args)
+            except PyMongoError as error:
+                errors.append(error)
+                raise
+
+        engine._run = noting  # type: ignore[assignment, method-assign]
         if kind == "text":
             engine._vectors = None  # Or your embeddings object is asked for nothing.
         name, deadline, pause = search.INDEXES[kind], time.monotonic() + wait, 0.2
         while True:
+            errors.clear()  # Only the last search decides: an earlier one may meet a restart.
             found, searched = engine.find(fact.text, current(self.alice), 10)
             if any(document["_id"] == fact.id for document in found):
-                return
+                return None
             if time.monotonic() >= deadline or SIGNALS:
                 break
             # Longer each time, because your embeddings object is asked each time.
             time.sleep(pause)
             pause *= 2
         if SIGNALS:
-            raise _Unknown("interrupted")
-        if error := engine.error:
-            verdict = _Unknown if _lost(error) else _Failed
-            raise verdict(
-                f"{name}: {_named(error)}. If it stays, delete that index and call "
-                "memory.create_indexes()"
+            return "interrupted"
+        if errors and _lost(errors[0]):
+            return f"{name}: no answer in time: run the check again"
+        if errors:
+            raise _Failed(
+                f"{name}: {_named(errors[0])}. The user may not be allowed to search, or the index "
+                "has another definition"
             )
         if searched == "unavailable":
             raise _Failed(
                 "no vector for the question: your embeddings object failed. If that was once, run "
                 "the check again"
             )
-        raise _Unknown(
-            f"{name} did not find the fact within {wait:g} seconds. Once is lag. If it stays, the "
-            "index has another definition: delete it and call memory.create_indexes()"
-        )
+        late = f"{name} did not find the fact within {wait:g} seconds"
+        return f"{late}. Once is lag. If it stays, {REMAKE}"
 
     def forgotten(self) -> str:
         facts = self.memory.current_facts(self.alice)
@@ -339,8 +345,7 @@ class _Check:
         preview = self.memory.preview(self.alice, facts[0].id)
         # With a replaced fact behind it, the words of both have to go.
         going = " ".join(fact.text for fact in [facts[0], *preview.replaced])
-        both = [self.old, self.new]
-        words = both if "replaced" in self.passed else [word for word in both if word in going]
+        words = [w for w in (self.old, self.new) if "replaced" in self.passed or w in going]
         name = self.collection.name
         expected = {f"{name}.text", f"{name}.statement", CHECKPOINTS, WRITES}
 
@@ -352,10 +357,9 @@ class _Check:
             raise _Unknown("the scan did not find the text before the forget, so it proves nothing")
         self.memory.forget(self.alice, preview, keep=())
         if left := places():
-            mine = {"_id": {"user": self.alice}, "threads_left": True}
-            if self.collection.find_one(mine, {"_id": 1}):
+            if self.collection.find_one({"_id": {"user": self.alice}, "threads_left": True}):
                 self.memory._keys.clear(self.alice)  # Raises why `forget` could not.
-                if not places():  # Such as after one dropped connection.
+                if not (left := places()):  # Such as after one dropped connection.
                     raise _Unknown("the old threads were deleted only at a second try")
             raise _Failed(f"forgotten text is still stored in {', '.join(sorted(left))}")
         return (
@@ -367,17 +371,12 @@ class _Check:
         left, why = [], ""
         for user in (self.alice, self.bob):  # Each on its own, so that one does not keep the other.
             try:
-                try:
-                    self.memory.forget_user(user)
-                except Exception as error:
-                    if not _lost(error):
-                        raise
-                    self.memory.forget_user(user)
-                if self.stored(user):
+                self.forget(user)
+                if anything_of(self.memory, user):
                     left.append(user)
             except Exception as error:
                 left.append(user)
-                why = f"{_named(error)}. "
+                why = f"{'no answer in time' if _lost(error) else _named(error)}. "
         if left:
             raise _Failed(
                 f"{why}May still be stored: users {', '.join(left)}. The next check that runs more "
@@ -385,35 +384,14 @@ class _Check:
             )
         return "the check's own users are removed"
 
-    def stored(self, user: str) -> bool:
-        anything = {"$or": [{"user": user}, {"_id": {"user": user}}]}
-        return bool(self.collection.find_one(anything, {"_id": 1})) or any(
-            self.database[name].find_one(threads_of(user), {"_id": 1})
-            for name in (CHECKPOINTS, WRITES)
-        )
-
-
-def places_holding(memory: Memory, user: str, text: str) -> set[str]:
-    """Every "collection.field" of this user whose raw value holds the text.
-
-    It reads the user's documents in Memory's collection and their threads in both checkpoint
-    collections, whatever their thread key, and no other collection.
-    """
-    collection = memory._collection
-    database = collection.database.with_options(read_preference=ReadPreference.PRIMARY)
-    of_user = {
-        collection.name: {"user": user},
-        CHECKPOINTS: threads_of(user),
-        WRITES: threads_of(user),
-    }
-    return {
-        f"{name}.{field}"
-        for name, where in of_user.items()
-        for document in database[name].find(where)
-        for field, value in document.items()
-        # As BSON, because text stays plain UTF-8 there, also inside a checkpoint's bytes.
-        if text.encode() in bson.encode({"value": value})
-    }
+    def forget(self, user: str) -> None:
+        for last in (False, True):
+            try:
+                with pymongo.timeout(LIMIT / 2):  # Or one silent connection takes all the time.
+                    return self.memory.forget_user(user)
+            except Exception as error:
+                if last or not _lost(error):
+                    raise
 
 
 def check(memory: Memory) -> int:
@@ -427,20 +405,19 @@ def check(memory: Memory) -> int:
     with tracing_context(enabled=False):
         run = _Check(memory)
         run.step("mongodb", run.mongodb, CONNECT)
-        if "mongodb" not in run.passed:
+        reached = "mongodb" in run.passed
+        try:
             for name in PROMISES[1:]:
-                print(f"UNKNOWN {name}: not tried")
-        else:
-            try:
-                for name in PROMISES[1:]:
-                    if SIGNALS:
-                        break
+                if not reached:
+                    print(f"UNKNOWN {name}: not tried")
+                elif not SIGNALS:
                     # It has its own limit on how long it goes on, which is checked between users.
                     limit = 3 * LIMIT if name == "unfinished-deletes" else LIMIT
                     run.step(name, getattr(run, name.replace("-", "_")), limit)
-            finally:
-                run.step("cleanup", run.cleanup)
-    print(NOT_TRIED, CANNOT_SEE, sep="\n")
+        finally:
+            if reached:
+                run.step("cleanup", run.cleanup, 2 * LIMIT)
+    print(LIMITS)
     return 1 if "FAIL" in run.verdicts else 3 if "UNKNOWN" in run.verdicts else 0
 
 
@@ -455,8 +432,7 @@ def _kind(thread_id: Any) -> str:
         owner(stored)
         return "plain"
     with suppress(ValueError):
-        name = own_id(stored)
-        owner(name)
+        owner(name := own_id(stored))
         if ObjectId.is_valid(stored[len(name) :]):
             return "keyed"
     return "other"
@@ -518,7 +494,8 @@ def main(arguments: Sequence[str]) -> int:
 
 def _stop(signum: int, frame: object) -> None:
     SIGNALS.append(signum)
-    signal.signal(signum, signal.SIG_DFL)  # A second one ends the process at once.
+    for either in (signal.SIGINT, signal.SIGTERM):  # Any second one ends the process at once.
+        signal.signal(either, signal.SIG_DFL)
 
 
 if __name__ == "__main__":

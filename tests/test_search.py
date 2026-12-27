@@ -1,10 +1,11 @@
 """Recall beyond the newest memories, on real search indexes."""
 
+import gc
 import logging
 import time
 from collections.abc import Iterator
 from copy import deepcopy
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -21,7 +22,7 @@ from conftest import (
     wait_until,
 )
 from langchain_core.embeddings import Embeddings
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage
 from proxy import Proxy
 from pymongo import MongoClient
 from pymongo.collection import Collection
@@ -690,6 +691,32 @@ def test_a_hung_look_for_the_indexes_does_not_hold_the_turn(
         assert time.monotonic() - started < 3
         assert proxy.failed
         assert result["messages"][-1].text == "ok"
+
+
+def test_a_search_that_failed_in_a_turn_keeps_no_words_after_the_user_is_forgotten(
+    db: Database[Document], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error that is kept holds, by its traceback, the messages of the turn that it was in."""
+    words = f"zq{uuid4().hex}"
+    monkeypatch.setattr("agent_with_memory.search.logger.disabled", True)  # pytest keeps records.
+    memory = Memory(db["memory"])
+
+    def refused(*args: object) -> list[Document]:
+        raise OperationFailure("refused", 13)
+
+    monkeypatch.setattr(memory._search, "_run", refused)
+    chat = Chat(memory)
+    add_facts(chat, *BOOKS, "Owns a last book")  # More than are sent, so that it searches.
+    chat.say(f"My boat is {words}.")
+    del chat
+    memory.forget_user("alice")
+    gc.collect()
+
+    # By type, because `isinstance` asks a weak proxy, which may be dead.
+    messages = (o for o in gc.get_objects() if issubclass(type(o), BaseMessage))
+    held = [o for o in messages if words in str(cast(BaseMessage, o).content)]
+
+    assert held == []
 
 
 class SlowQuery(Meanings):

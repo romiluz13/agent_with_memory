@@ -115,6 +115,8 @@ def test_with_the_default_backend_the_copies_of_a_summary_go_with_a_forget(
     [history] = [str(file) for path, file in files.items() if "conversation_history" in path]
     assert "I live in Paris." in history, "Deep Agents copied the message that it took out"
     [fact] = memory.current_facts("alice")
+    stored = places_holding("Paris", db)
+    assert {"memory.text", "checkpoints.checkpoint"} <= stored, "the scan is blind"
 
     memory.forget("alice", memory.preview("alice", fact.id), keep=())
 
