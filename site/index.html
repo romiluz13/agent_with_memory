@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<title>agent_with_memory: you deleted it, now look behind it</title>
+<meta name="description" content="Agent memory your users can see, fix and delete.">
+<meta name="theme-color" content="#b4c6bd">
+<meta property="og:title" content="You deleted it. Now look behind it.">
+<meta property="og:description" content="Agent memory your users can see, fix and delete.">
+<meta property="og:url" content="https://romiluz13.github.io/agent_with_memory/">
+<meta property="og:image" content="https://romiluz13.github.io/agent_with_memory/social.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23ffb3c4' stroke='%231b2a7a' d='M5.5 1.5h9v8h-9z'/%3E%3Cpath fill='%23fff' stroke='%231b2a7a' d='M1.5 5.5h9v8h-9z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="page.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+<header>
+  <p class="name">agent_with_memory</p>
+  <p class="what">Agent memory your users can see, fix and delete. For LangChain agents, on LangGraph and MongoDB.</p>
+  <a href="https://github.com/romiluz13/agent_with_memory">Code on GitHub</a>
+</header>
+<main>
+  <section class="look" aria-labelledby="title">
+    <h1 id="title"><span class="if-deleted">You deleted it.</span><span class="if-forgotten">Forget it instead.</span> <span>Now look behind it.</span></h1>
+
+    <figure class="stage">
+      <figcaption class="unseen"><span class="if-deleted">The stored documents that hold the sentence, front to back.</span><span class="if-forgotten">Empty places, where documents held the sentence before the forget.</span> In front stands the conversation as your application reads it.</figcaption>
+      <div class="scene if-deleted">
+        <ol class="stack removed">
+          <li class="sheet front"><span class="kind">your app, after delete</span> <span class="hole"></span></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint_write"><span class="kind">checkpoint write</span> <q class="found">I live in Oslo.</q></li>
+          <li class="tray" aria-hidden="true">Your database</li>
+        </ol>
+      </div>
+      <div class="scene if-forgotten">
+        <ol class="stack ours" aria-hidden="true">
+          <li class="sheet front"><span class="kind">your app, after forget</span> <span class="hole"></span></li>
+          <li class="sheet message"><span class="kind">message, in memory</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet fact"><span class="kind">fact, in memory</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint"><span class="kind">checkpoint</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint_write"><span class="kind">checkpoint write</span> <q class="found">I live in Oslo.</q></li>
+          <li class="sheet checkpoint_write"><span class="kind">checkpoint write</span> <q class="found">I live in Oslo.</q></li>
+          <li class="tray" aria-hidden="true">Your database</li>
+        </ol>
+      </div>
+    </figure>
+
+    <div class="turn">
+      <label for="turn">Turn the stack</label>
+      <input id="turn" type="range" min="0" max="100" value="100">
+    </div>
+
+    <div class="choose">
+    <fieldset>
+      <legend class="unseen">How the sentence is removed</legend>
+      <label><input type="radio" name="how" id="deleted" checked><span><b>Delete</b> with RemoveMessage</span></label>
+      <label><input type="radio" name="how" id="forgotten"><span><b>Forget</b> with this library</span></label>
+    </fieldset>
+    <a class="try" href="#use">Try it</a>
+    </div>
+
+    <div class="count" role="status">
+      <div class="if-deleted">
+        <p class="big"><strong data-run="removed.after">4</strong> stored documents still hold the sentence.</p>
+        <p class="condition">After LangGraph’s <code>RemoveMessage</code>, in this recording: one message, one reply, default settings.</p>
+        <p class="removed-count">LangGraph saves a copy of the conversation at each step, a <dfn>checkpoint</dfn>, and keeps what a step wrote beside it, a checkpoint write. The delete left those copies: <span data-run="removed.before">4</span> before the delete, <span data-run="removed.after">4</span> after it.</p>
+      </div>
+      <div class="if-forgotten zero-and-reach">
+        <p class="big zero"><strong data-run="ours.after">0</strong> of the documents this application reads still hold the sentence.</p>
+        <p class="big reach">Forgetting does not reach the database’s log or its backups, the files of a search index until MongoDB cleans them, or your screen. With a real model it also could not reach your traces and the model provider.</p>
+      </div>
+    </div>
+
+    <div class="story">
+      <div class="if-deleted">
+        <p>A user wrote “I live in Oslo.” and got one reply. You removed the message and the reply with <a href="https://docs.langchain.com/oss/python/langgraph/add-memory#delete-messages"><code>RemoveMessage</code></a>. LangGraph’s page says it: <a href="https://docs.langchain.com/oss/python/langgraph/add-memory#manage-short-term-memory">“Messages can still appear in earlier checkpoints. To clear the thread’s saved state and history from the checkpointer, delete all checkpoints for the thread.”</a></p>
+        <p>LangGraph alone can remove them: read the messages that stay, call <code>delete_thread</code>, which removes every checkpoint of the conversation, and write those messages back with <code>update_state</code>.</p>
+      </div>
+      <div class="if-forgotten">
+        <p>The same sentence, said to an agent with this library. Before the forget, <span data-run="ours.before">9</span> documents held it: the message and the fact, which this library keeps, checkpoints (<span data-run="ours.before.checkpoint">5</span>) and checkpoint writes (<span data-run="ours.before.checkpoint_write">2</span>). Without the library there are fewer: no fact is kept, and fewer checkpoints are saved. One <code>memory.forget</code> removed them. It also makes all of this user’s conversations again from the messages that stay, without earlier tool calls, and a turn that waits for approval ends.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="forgotten-scene" aria-labelledby="forgotten-title">
+    <h2 id="forgotten-title">Forgotten</h2>
+    <p>What the library adds: it finds which messages, facts and replies go, in all of a user’s conversations, and shows them to you before they go. You choose which replies go too. A reply that you keep may repeat the fact.</p>
+    <pre><code data-forget>fact = memory.current_facts("alice")[0]
+preview = memory.preview("alice", fact.id)  # Deletes nothing yet.
+preview.messages  # What Alice said that the fact came from. It goes too.
+preview.replaced, preview.others  # Older facts behind it, and others from those messages.
+preview.replies  # Replies that may repeat it. You choose which of them stay.
+memory.forget("alice", preview, keep=())  # Or the ids of replies to keep, or "all".</code></pre>
+  </section>
+
+  <section class="use" id="use" aria-labelledby="use-title">
+    <h2 id="use-title">Use it</h2>
+    <p>See it first, with no API key, in a clone of the repository (needs Docker and uv):</p>
+    <pre><code>uv run --no-dev demo</code></pre>
+    <p>Version <span data-version>2.0.0</span>. It installs from this address only, not from PyPI.</p>
+    <pre><code data-install>pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.0.0" langchain-anthropic</code></pre>
+    <p>Add one middleware and the checkpointer that comes with it to your agent. <code>create_agent</code> is LangChain’s; <code>client</code>, <code>model</code> and <code>small_model</code> are your MongoClient and your two models.</p>
+    <pre><code data-example>from agent_with_memory import Memory, ModelExtractor, UserMemoryMiddleware
+memory = Memory(client["my_app"]["memory"])
+remembering = UserMemoryMiddleware(memory, ModelExtractor(small_model))
+agent = create_agent(
+    model,
+    middleware=[remembering],
+    checkpointer=memory.saver(),
+)</code></pre>
+    <p>Call it with <code>memory.config(user, conversation)</code>: a thread id of your own is refused.</p>
+  </section>
+</main>
+<footer>
+  <p data-recorded>Recorded on 2026-12-27, on MongoDB 9.0.9 with LangGraph 1.3.6. The database is real; the replies and what counts as a fact are scripted. It has not been run with a real model yet. One message, one reply, default settings. No real phone has been tried.</p>
+  <p><a href="archivo-OFL.txt">Font: Archivo, SIL Open Font License</a></p>
+</footer>
+</body>
+</html>

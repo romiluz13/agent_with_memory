@@ -6,3 +6,5 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 dist/
+tests/page/node_modules
+tests/page/test-results/

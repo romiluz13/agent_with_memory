@@ -165,3 +165,5 @@ The search indexes are built once and kept between runs. Call `wait_for_search(d
 `tests/test_readme.py` runs the README's Python code as written, so keep its blocks runnable from top to bottom.
 
 `INSTALL_FOR_AGENTS.md` is what a coding agent follows to add the package to a project. `tests/test_agent_guide.py` runs its Python blocks, tries its known mistakes and holds its length and install line. The sample project, its judge and what agent runs showed are on the branch `agent-runs`.
+
+The landing page is `site/`. Its numbers come from `site/run.json` (`uv run python tests/page_recording.py`), and `tests/page/` holds its browser tests (`npm ci && npm test`).

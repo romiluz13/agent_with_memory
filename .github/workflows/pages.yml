@@ -1,0 +1,64 @@
+name: page
+
+# Tests the landing page on every change to it. Publishes it with a release, or by hand after a
+# corrected sentence.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    branches: [main, v2]
+    paths: [site/**, tests/page/**, tests/test_page.py, README.md, pyproject.toml, .github/workflows/pages.yml]
+  pull_request:
+    paths: [site/**, tests/page/**, tests/test_page.py, README.md, pyproject.toml, .github/workflows/pages.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: tests/page
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+      # What the page says against the recording and the project. It needs no MongoDB.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked && uv run pytest tests/test_page.py
+        working-directory: .
+      - run: npm ci
+      - run: npx playwright install --with-deps
+      - run: npm test
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    # A release that is no pre-release, or by hand from the default branch or a version tag.
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' &&
+      (github.ref_name == github.event.repository.default_branch || startsWith(github.ref, 'refs/tags/v')))
+    # One publication at a time, whatever the ref.
+    concurrency:
+      group: github-pages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
