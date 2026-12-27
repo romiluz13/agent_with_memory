@@ -65,18 +65,21 @@ class Turn:
         ]
         self._write(lambda: self._store_events(events, self.run.began))
 
-    def forgotten_replies(self, ids: Sequence[str]) -> tuple[set[str], set[str]]:
-        """Of these messages of the conversation, those whose last reply was forgotten.
+    def questions_that_lost_a_reply(self, ids: Sequence[str]) -> tuple[set[str], set[str]]:
+        """Of these messages of the user, those whose last reply was forgotten.
 
         And of those, the ones that have no other reply either. Asked of the events, because the
-        thread may be gone, and a caller may still have all of it.
+        thread may be gone, and a caller may still have all of it, also in another conversation.
         """
         if not self.run.forgotten:
             return set(), set()
-        mine = {**self._here, "_id": {"$in": ids}, "answered_by": {"$in": [*self.run.forgotten]}}
-        lost = [event["_id"] for event in self._collection.find(mine, {"_id": 1})]
-        replies = {**self._here, "role": "assistant", "answers": {"$in": lost}}
-        kept = self._collection.find(replies, {"answers": 1})
+        mine = {"user": self._user, "_id": {"$in": ids}}
+        mine["answered_by"] = {"$in": [*self.run.forgotten]}
+        found = self._collection.find(mine, {"conversation": 1})
+        lost = {event["_id"]: event["conversation"] for event in found}
+        there = {"$in": [*lost.values()]}
+        replies = {"user": self._user, "conversation": there, "role": "assistant"}
+        kept = self._collection.find({**replies, "answers": {"$in": [*lost]}}, {"answers": 1})
         return set(lost), set(lost) - {id for reply in kept for id in reply["answers"]}
 
     def count_replies(self) -> int:

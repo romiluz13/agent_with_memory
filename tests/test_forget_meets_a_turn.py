@@ -20,14 +20,19 @@ from conftest import (
     weather,
 )
 from langchain.agents import create_agent
-from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    HumanInTheLoopMiddleware,
+    SummarizationMiddleware,
+)
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.types import Command, Overwrite
-from pymongo import AsyncMongoClient, MongoClient
+from pymongo import AsyncMongoClient, MongoClient, ReadPreference
 from pymongo.database import Database
 from pymongo.monitoring import CommandListener
+from pymongo.read_concern import ReadConcern
 from raw_scan import places_holding
 
 from agent_with_memory import Fact, ForgottenError, Memory, NewFact, UserMemoryMiddleware
@@ -585,3 +590,195 @@ def test_an_async_client_is_refused_when_memory_is_made() -> None:
 
     with pytest.raises(TypeError, match="not of an AsyncMongoClient"):
         Memory(collection)  # type: ignore[arg-type]
+
+
+# Old histories in which the forgotten reply was what told old messages from new ones
+
+
+def test_a_question_that_had_failed_is_not_asked_again_after_a_forget(chat: Chat) -> None:
+    extractor = Finds()
+    history = talked(chat, extractor, HOME)
+    chat.fail(FOOD)
+    chat.use(extractor, [AIMessage("Eat.", id="r2")])
+    chat.say(ART)
+    forget(chat.memory)
+    extractor.read.clear()
+    chat.use(extractor)
+
+    chat.say([*history, FOOD, ART, AIMessage("Eat.", id="r2"), HumanMessage("Bye", id="q4")])
+
+    assert extractor.read == ["Bye"]
+    assert chat.memory.current_facts("alice") == []
+
+
+def test_a_question_is_old_if_the_caller_holds_its_forgotten_reply(chat: Chat) -> None:
+    """The question has a later reply that is kept, so only the history tells that it is old."""
+    extractor = Finds()
+    talked(chat, extractor, HOME)
+    first = Chat(chat.memory, chat.saver)
+    chat.use(extractor, [AIMessage("Paris?", id="first")])
+    meanwhile = Meanwhile("during the model", lambda: chat.say(FOOD))
+    first.use(extractor, [AIMessage("Paris!", id="last")], others=[meanwhile])
+    first.say(FOOD)
+    forget(chat.memory, keep=["last"])
+    extractor.read.clear()
+    chat.use(extractor)
+
+    chat.say([FOOD, AIMessage("Paris?", id="first"), HumanMessage("Bye", id="q4")])
+
+    assert extractor.read == ["Bye"]
+
+
+def test_a_summary_before_a_forgotten_reply_is_not_taken_for_the_users(chat: Chat) -> None:
+    extractor = Finds()
+    talked(chat, extractor, HOME)
+    forget(chat.memory)
+    extractor.read.clear()
+    chat.use(extractor)
+    summary = HumanMessage("In short: they live in Paris.", id="sum")
+
+    chat.say([summary, AIMessage("Reply 1", id="r1"), HumanMessage("Bye", id="q4")])
+
+    assert extractor.read == ["Bye"]
+    assert chat.memory.current_facts("alice") == []
+
+
+def test_an_old_history_is_answered_in_another_conversation_after_a_forget(chat: Chat) -> None:
+    extractor = Finds()
+    history = talked(chat, extractor, HOME, FOOD)
+    forget(chat.memory)
+    extractor.read.clear()
+    chat.use(extractor)
+
+    chat.say([*history, HumanMessage("Bye", id="q4")], conversation="second")
+
+    assert request(chat) == ["Bye"]
+    assert extractor.read == ["Bye"]
+
+
+# The last look before a call, and the one after it
+
+
+class ForgetsAt(CommandListener):
+    """Forgets just before MongoDB is sent the first command that holds this."""
+
+    def __init__(self, memory: Memory) -> None:
+        self.memory, self.part = memory, ""
+
+    def started(self, event: Any) -> None:
+        if self.part and self.part in str(event.command):
+            self.part = ""
+            forget(self.memory)
+
+    def succeeded(self, event: Any) -> None: ...
+
+    def failed(self, event: Any) -> None: ...
+
+
+@pytest.mark.parametrize("api", ["invoke", "ainvoke"])
+@pytest.mark.parametrize(
+    ("part", "ran"),
+    [("'began': {'$gt'", []), ("]}, 'kind': 'fact'", ["look"])],
+    ids=["at the look for a newer message", "at the read of what was recalled"],
+)
+async def test_a_forget_during_the_reads_of_a_resumed_turn_is_seen(
+    chat: Chat, db: Database[Document], api: str, part: str, ran: list[str]
+) -> None:
+    chat.say("I live in Paris.")
+    asks = HumanInTheLoopMiddleware(interrupt_on={"look": True})
+    paused = Tools()
+    chat.use(replies=paused.replies, tools=paused.all, others=[asks])
+    chat.say("Book it.")
+    forgets = ForgetsAt(chat.memory)
+    listened = MongoClient[Document](MONGODB_URI, event_listeners=[forgets])
+    resumed = Chat(Memory(listened[db.name]["memory"]))
+    tools = Tools()
+    resumed.use(replies=tools.replies[1:], tools=tools.all, others=[asks])
+    decision = Command[Any](resume={"decisions": [{"type": "approve"}]})
+    config = resumed.memory.config("alice", "first")
+    forgets.part = part
+
+    with pytest.raises(ForgottenError, match=TOLD):
+        await run(resumed.agent, api, decision, config)
+
+    assert not forgets.part, "nothing was forgotten"
+    assert (tools.ran, resumed.model.requests) == (ran, [])
+
+
+class Guard(AgentMiddleware[Any, Any, Any]):
+    """Sends the history to a model of its own after each call of the agent's."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.looked = 0
+
+    def after_model(self, state: Any, runtime: Any) -> None:
+        self.looked += 1
+
+
+@pytest.mark.parametrize("api", ["invoke", "ainvoke"])
+async def test_no_hook_runs_after_a_model_call_that_a_forget_overtook(chat: Chat, api: str) -> None:
+    chat.say("I live in Paris.")
+    guard = Guard()
+    chat.use(others=[guard, Meanwhile("during the model", lambda: forget(chat.memory))])
+    config = chat.memory.config("alice", "first")
+
+    with pytest.raises(ForgottenError, match=TOLD):
+        await run(chat.agent, api, {"messages": [HumanMessage("Hi.")]}, config)
+
+    assert (len(chat.model.requests), guard.looked) == (1, 0)
+
+
+# The preview, and how Memory reads
+
+
+def test_the_preview_lists_a_reply_that_was_sent_any_of_the_facts(chat: Chat) -> None:
+    chat.say("I have a cat.", conversation="one")
+    chat.say("I have a dog.", conversation="two")
+    chat.say("Which pets?", conversation="three")
+    asked = chat.memory.events("alice", "three")[-1]
+
+    for fact in chat.memory.current_facts("alice"):
+        replies = chat.memory.preview("alice", fact.id).replies
+        assert asked.id in [reply.reply.id for reply in replies], fact.text
+
+
+class Reads(CommandListener):
+    """Keeps how each read outside a transaction asks to be read."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, Any]] = []
+
+    def started(self, event: Any) -> None:
+        if event.command_name in ("find", "aggregate") and "autocommit" not in event.command:
+            collection = event.command[event.command_name]
+            self.asked.append((collection, event.command.get("readConcern")))
+
+    def succeeded(self, event: Any) -> None: ...
+
+    def failed(self, event: Any) -> None: ...
+
+
+def test_memory_reads_neither_as_the_client_prefers_nor_with_its_concern(
+    chat: Chat, db: Database[Document]
+) -> None:
+    chat.say("I live in Paris.")
+    reads = Reads()
+    client = MongoClient[Document](
+        MONGODB_URI,
+        readPreference="secondaryPreferred",
+        readConcernLevel="majority",
+        event_listeners=[reads],
+    )
+    memory = Memory(client[db.name]["memory"])
+
+    forget(memory)
+
+    assert {collection for collection, _ in reads.asked} >= {"memory", "checkpoints"}
+    for collection, concern in reads.asked:
+        assert concern is None, collection
+    # On a direct connection the driver writes one read preference for all, so the commands cannot
+    # show it: ask what Memory reads through, the threads too.
+    for handle in (memory._collection, memory._keys._database):
+        assert handle.read_preference == ReadPreference.PRIMARY
+        assert handle.read_concern == ReadConcern()

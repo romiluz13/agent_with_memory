@@ -241,7 +241,8 @@ def test_after_a_forget_a_turn_without_a_reply_stores_no_fact_and_no_thread(
 
     given: Any = {"messages": [HumanMessage("I have a cat.")]}
     # Then LangGraph writes only once, at the very end.
-    chat.agent.invoke(given, chat.memory.config("alice", "second"), durability="exit")
+    with pytest.raises(ForgottenError):
+        chat.agent.invoke(given, chat.memory.config("alice", "second"), durability="exit")
 
     assert chat.memory.current_facts("alice") == []
     [asked] = chat.memory.events("alice", "second")

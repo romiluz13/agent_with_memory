@@ -24,6 +24,7 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langsmith import Client, tracing_context
 from proxy import Proxy
 from pymongo import MongoClient
+from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import AutoReconnect, ExecutionTimeout, OperationFailure, PyMongoError
 from pymongo.operations import SearchIndexModel
@@ -124,6 +125,29 @@ def test_where_the_rankings_cannot_be_joined_the_search_line_says_by_words(
     verdict, detail = lines(printed)["search"]
     assert (verdicts["search"], verdict) == ("PASS", "PASS"), printed
     assert "by words" in detail and "$rankFusion" in detail
+    assert memory._search._joins is not known, "the check learns nothing for the app"
+
+
+@pytest.mark.parametrize("code", [6, 50])
+def test_a_joined_search_that_fails_is_not_called_a_search_by_meaning(
+    db: Database[Document],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: int,
+) -> None:
+    aggregate = Collection.aggregate
+
+    def fails(collection: Any, pipeline: list[Document], *args: Any, **kwargs: Any) -> Any:
+        if "$rankFusion" in pipeline[0]:
+            raise OperationFailure("failed", code)
+        return aggregate(collection, pipeline, *args, **kwargs)
+
+    memory = used(db)
+    monkeypatch.setattr(Collection, "aggregate", fails)
+
+    _, verdicts, printed = run(memory, capsys)
+
+    assert verdicts["search"] == "UNKNOWN", printed
 
 
 def test_the_scan_names_every_place_of_one_user_that_holds_a_text(

@@ -835,6 +835,46 @@ def test_an_embeddings_error_is_logged_by_its_type_only(
     assert "ConnectionError" in caplog.text and "PEANUTS" not in caplog.text
 
 
+def test_search_is_by_words_and_meaning_or_says_why_not(
+    chat_with_vectors: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Holds on a real MongoDB 8.0 as well, whose refusal the other tests only imitate."""
+    add_facts(chat_with_vectors, "Allergic to shellfish", *BOOKS)
+    wait_for_search(db)
+
+    assert "Allergic to shellfish" in chat_with_vectors.recalled("Shellfish")
+
+    said = [r.message for r in caplog.records if r.name == "agent_with_memory.search"]
+    if receipt(chat_with_vectors).search == "hybrid":
+        assert said == []
+    else:
+        assert receipt(chat_with_vectors).search == "text"
+        assert len(said) == 1 and "$rankFusion" in said[0]
+
+
+def test_a_refusal_of_one_ranking_is_logged_as_any_failure(
+    chat: Chat,
+    db: Database[Document],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    aggregate = Collection.aggregate
+
+    def refuses(collection: Any, pipeline: list[Document], *args: Any, **kwargs: Any) -> Any:
+        if "$search" in pipeline[0]:
+            raise OperationFailure("refused", 224, {"codeName": "QueryFeatureNotAllowed"})
+        return aggregate(collection, pipeline, *args, **kwargs)
+
+    add_facts(chat, "Allergic to shellfish", *BOOKS)
+    wait_for_search(db)
+    monkeypatch.setattr(Collection, "aggregate", refuses)
+
+    chat.recalled("Shellfish")
+
+    assert receipt(chat).search == "unavailable"
+    assert "Search by text failed" in caplog.text and "$rankFusion" not in caplog.text
+
+
 def test_one_ranking_runs_by_itself_and_the_best_comes_first(db: Database[Document]) -> None:
     """MongoDB 8.0 may refuse `$rankFusion`, and one ranking needs none."""
     commands = Commands()

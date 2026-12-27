@@ -178,6 +178,7 @@ async def test_the_ancestors_that_deep_agents_reads_begin_no_run(
         agent.invoke(given, config) if api == "invoke" else await agent.ainvoke(given, config)
         per_turn.append(reads.own - before)
 
+    assert per_turn[1] > 0, "the listener is blind"
     assert per_turn[1:] == per_turn[1:2] * 5
     said = [message.text for message in agent.get_state(config).values["messages"]]
     assert said == [text for turn in range(6) for text in (f"Message {turn}", "ok")]

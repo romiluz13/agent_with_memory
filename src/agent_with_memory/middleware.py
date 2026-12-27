@@ -7,6 +7,7 @@
    thinking and old messages out of the history. A turn that uses tools calls the model several
    times.
 3. `wrap_tool_call` refuses a tool that has waited for approval if the user has said more since.
+   Both of these end the turn if something was forgotten, before the call and after it.
 4. `after_agent` stores the reply, which completes the turn, and then extracts facts from what the
    user said.
 
@@ -134,14 +135,17 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         left_open = state.get("asked") or []
         # A caller that sends the whole conversation may still have what the user has deleted, and
         # questions whose replies are gone. Those are answered already, and are not asked again.
-        answered, unanswered = turn.forgotten_replies([str(m.id) for m in state["messages"]])
-        messages = [m for m in state["messages"] if m.id not in turn.run.forgotten | unanswered]
+        lost, left_out = turn.questions_that_lost_a_reply([str(m.id) for m in state["messages"]])
+        messages = [m for m in state["messages"] if m.id not in turn.run.forgotten | left_out]
         came_back = len(messages) < len(state["messages"])
         if left_open:
             added = turn.added(left_open[-1])
             messages = [message for message in messages if message.id not in added]
         # If the call brought nothing new, the whole failed turn is tried again.
-        said = [m for m in _said_now(messages, left_open) if m.id not in answered]
+        # What is new is told from the history as it was sent: without the forgotten replies, the
+        # questions before them would look new.
+        kept = {m.id for m in messages}
+        said = [m for m in _said_now(state["messages"], left_open) if m.id in kept - lost]
         said = said or [m for m in messages if m.id in left_open]
         try:
             if not said:
@@ -167,16 +171,20 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
     ) -> ExtendedModelResponse[Any]:
-        request, update = self._prepare(request)
-        return ExtendedModelResponse(handler(request), Command(update=update))
+        request, update, turn = self._prepare(request)
+        response = handler(request)
+        turn.refuse_if_forgotten()  # Before another middleware's hook sends a model the history.
+        return ExtendedModelResponse(response, Command(update=update))
 
     async def awrap_model_call(
         self,
         request: ModelRequest[Any],
         handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
     ) -> ExtendedModelResponse[Any]:
-        request, update = await asyncio.to_thread(self._prepare, request)
-        return ExtendedModelResponse(await handler(request), Command(update=update))
+        request, update, turn = await asyncio.to_thread(self._prepare, request)
+        response = await handler(request)
+        await asyncio.to_thread(turn.refuse_if_forgotten)
+        return ExtendedModelResponse(response, Command(update=update))
 
     def wrap_tool_call(
         self,
@@ -241,18 +249,19 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         """Every tool passes here, but only the first ones after a pause have waited."""
         state = cast(TurnState, request.state)
         turn = self._memory._turn(get_config())
-        turn.refuse_if_forgotten()
         if _asked(state)[-1] not in self._recalled.get(turn.run, {}):
             turn.refuse_if_older(state["began"])
+        turn.refuse_if_forgotten()  # Last, so that nothing comes between it and the call.
         return turn
 
-    def _prepare(self, request: ModelRequest[Any]) -> tuple[ModelRequest[Any], dict[str, Any]]:
-        """The request as the model gets it, and what to keep for the next one of the turn."""
+    def _prepare(
+        self, request: ModelRequest[Any]
+    ) -> tuple[ModelRequest[Any], dict[str, Any], Turn]:
+        """The request as the model gets it, what to keep for the next one, and the turn."""
         state = cast(TurnState, request.state)
         asked = _asked(state)
         carrier = asked[-1]  # The one that the reply follows.
         turn = self._memory._turn(get_config())
-        turn.refuse_if_forgotten()
         if added := _added_after(carrier, request.messages):
             # If this call fails, nothing in the thread tells them from what the user says next.
             turn.note_added(carrier, added)
@@ -263,7 +272,8 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             recalled = cache[carrier] = turn.recalled(carrier)
 
         messages, digest = for_model(request.messages, asked, recalled, state.get("prefix_digest"))
-        return request.override(messages=messages), {"prefix_digest": digest}
+        turn.refuse_if_forgotten()  # Last, so that nothing comes between it and the call.
+        return request.override(messages=messages), {"prefix_digest": digest}, turn
 
 
 def _read_back(turn: Turn, sent: Sequence[AnyMessage]) -> dict[str, Any]:

@@ -294,10 +294,12 @@ class _Check:
             return line
         # Each index answered by itself. A turn asks both at once, which MongoDB may refuse.
         engine = copy.copy(self.memory._search)
-        engine.find(fact.text, current(self.alice), 10)
-        if engine._joins:
+        _, searched = engine.find(fact.text, current(self.alice), 10)
+        if searched == "hybrid":
             return f"{line} and by meaning"
-        return f"{line}. MongoDB refuses $rankFusion, so turns do not search by meaning"
+        if not engine._joins:
+            return f"{line}. MongoDB refuses $rankFusion, so turns do not search by meaning"
+        raise _Unknown(f"{line}, but not by words and meaning at once: run the check again")
 
     def search_alone(self, kind: str, fact: Fact, wait: float) -> str | None:
         """With one index, because a hit of the other would hide that this one finds nothing.

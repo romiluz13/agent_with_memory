@@ -45,7 +45,10 @@ NO_BRANCHES = (
 
 
 class ForgottenError(RuntimeError):
-    """Something was forgotten since this turn began, so nothing more of the turn is stored."""
+    """Something was forgotten since this turn began.
+
+    Nothing more of the turn is stored, and it calls no further model or tool.
+    """
 
 
 # Each run is its own key in the middleware's cache, also if another began with the same.

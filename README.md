@@ -80,7 +80,7 @@ Put `UserMemoryMiddleware` before any middleware that adds a message. Otherwise 
 
 `ainvoke` and `astream` work too, and do not block the event loop. `Memory` takes a `MongoClient` there too, not an `AsyncMongoClient`.
 
-A turn sends MongoDB about 46 commands, 57 with one tool call, most of them one after another, so keep your app in the region of your cluster.
+A turn sends MongoDB about 47 commands, 59 with one tool call, most of them one after another, so keep your app in the region of your cluster.
 
 ## What is saved about a user
 
@@ -149,7 +149,7 @@ The second argument of `Memory` decides how search works:
 | | Finds | Needs |
 | --- | --- | --- |
 | `Memory(collection)` | the same words | nothing more |
-| `Memory(collection, "voyage-4")` | also the same meaning. MongoDB makes the vectors. | Atlas. On your own MongoDB this is a [preview](https://www.mongodb.com/docs/search/self-managed/current/installation/docker/). It needs a Voyage AI key and the image `mongodb/mongodb-atlas-local:preview`, which this repository does not use. |
+| `Memory(collection, "voyage-4")` | also the same meaning. MongoDB makes the vectors. | Atlas. On your own MongoDB this is a [preview](https://www.mongodb.com/docs/search/self-managed/current/installation/docker/). It needs a Voyage AI key and the image `mongodb/mongodb-atlas-local:preview`, which this repository does not use. It needs MongoDB 9.0 or newer: on the 8.0.40 image the index never got ready. |
 | `Memory(collection, embeddings)` | also the same meaning. Your LangChain embeddings object makes the vectors. | whatever that object needs |
 
 Only facts are searched. The words of a message are in no search index, and no vector is stored for it. So search by meaning makes one vector for each fact when it is stored, and one for each turn that searches. It also means that what your extractor misses is not known in other conversations.
@@ -158,7 +158,7 @@ Words are the default because they need no key. For "What can I cook tonight?" t
 
 An embeddings object gives a vector only to facts that are stored from then on. Older ones are still found by their words. If you change the model later, start a new collection.
 
-Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It searches by words from 8.0, and by words and meaning together where `$rankFusion` is allowed. Where it is refused, facts are found by words only, and the log says so once. Tried on the images 8.0.40, which refuses it, and 9.0.9, not on Atlas. It creates two search indexes at most, and a free Atlas cluster allows three, and 100 operations a second for all your users together.
+Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It searches by words from 8.0, and by words and meaning together where `$rankFusion` is allowed. Where it is refused, facts are found by words only until your app starts again, and the log says so once. Tried on the images 8.0.40, which refuses it, and 9.0.9, not on Atlas. It creates two search indexes at most, and a free Atlas cluster allows three, and 100 operations a second for all your users together.
 
 ## Change memory, and Claude still answers
 
@@ -253,7 +253,7 @@ The preview also shows:
 What it costs:
 
 - Every thread of the user is made again from the messages that remain, so the tool calls of earlier turns are gone from the thread. A turn that waits for approval cannot go on, in any of the user's conversations.
-- A turn that runs meanwhile raises a `ForgottenError` (this and `PreviewChangedError` are imported from `agent_with_memory`), and its reply is not stored. It asks before each call of the model and each tool, and after each tool, so once `forget` has returned it sends the model nothing more and starts no tool. What is on its way already cannot be called back: a request to the model, a running tool, what a subagent does. **Tools that ran before have run**, so see what they did before you send the message again. Middleware that retries a model call or a tool goes before `UserMemoryMiddleware`: after it, a retry is not checked. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`. A `correct` that meets a `forget` raises the same, and stores nothing. If its fact is deleted already, it raises a `ValueError`.
+- A turn that runs meanwhile raises a `ForgottenError` (this and `PreviewChangedError` are imported from `agent_with_memory`), and its reply is not stored. It asks right before each call of the model and each tool, and again after each. What is on its way already cannot be called back: a request to the model, a running tool, what a subagent does. **Tools that ran before have run**, so see what they did before you send the message again. Middleware that retries a model call or a tool goes before `UserMemoryMiddleware`: whatever after it calls a model by itself, or calls one again, is not checked. And one that turns errors into answers, before it, hides this error until the agent's next model call or tool: a summary that is made in between still sends the old messages to its model. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`. A `correct` that meets a `forget` raises the same, and stores nothing. If its fact is deleted already, it raises a `ValueError`.
 - What the user says during a `forget` waits for it, and then raises the same error. A call that waits for 5 seconds raises a `TimeoutError`. This can also happen for about a minute after a process was killed at the wrong moment.
 - `forget` may take 50 seconds, and raises a `TimeoutError` after that. With a local MongoDB that has 2 GB of memory, 30,000 turns took 5 seconds. From about 40,000 turns on, "keep none" ran out of time, and trying again does not help. Keep more of the replies then: with `keep="all"`, 100,000 turns took 14 seconds.
 - `forget_user` has no such limit. It took 18 seconds for 100,000 turns.
@@ -265,7 +265,7 @@ What it cannot reach:
 - The database's log, its backups, and the files of a search index until MongoDB cleans them up.
 - Files that other middleware or tools write. Deep Agents copies old messages of a long conversation to its backend. With the default one they go too; with one on disk or in a store you delete them yourself.
 - What has already left: at the model's provider, in your traces and logs, and in the browser. With `LANGSMITH_TRACING` on, each turn's text goes to LangSmith, where no `forget` reaches.
-- What the caller sends again. A deleted message is recognised by its id: alone it is refused, and in a longer history it is left out. Without its old id it is a new message. `forget_user` keeps no trace of the user, ids neither: a tab that is still open sends its old history into the new thread and to the model, though no message or fact is stored from it. Have such tabs start over. The tool calls and results in a history that you send are not recognised either.
+- What the caller sends again. A deleted message is recognised by its id: alone it is refused, and in a longer history it is left out. Without its old id it is a new message. `forget_user` keeps no trace of the user, ids neither: a tab that is still open sends its old history into the new thread and to the model, and a question in it that had no reply is asked and stored again. Have such tabs start over. The tool calls and results in a history that you send are not recognised either.
 
 It works only with `memory.saver()`, and any other checkpointer is refused. So LangGraph's own server, which brings its own, is not supported. Threads that a plain `MongoDBSaver` stored are not read: those conversations go on from Memory's messages. The saver uses the collections `checkpoints` and `checkpoint_writes`, so have one Memory collection in a database. It needs transactions, which Atlas and the Docker image used here have, and a single MongoDB server without a replica set does not.
 
@@ -358,7 +358,7 @@ Three limits:
 - If the process is killed while the model is called, the message is stored, and may go out together with the next one.
 - If a turn fails, a `HumanMessage` that other middleware added after the last model call, or put in place of the user's own message, may be stored as the user's.
 
-If only saving the facts fails, the user still gets the reply, and the message says so. It says so from the moment it is stored until its facts are, so this list also has the messages of turns that failed, were cancelled or were overtaken while they waited, and of turns that still run or wait. Try them again on their own, and leave the recent ones, which a turn may still be working on: extracting such a one as well costs a second call:
+If only saving the facts fails, the user still gets the reply, and the message says so. It says so from the moment it is stored until its facts are, so this list also has the messages of turns that failed, were cancelled or were overtaken while they waited, and of turns that still run or wait. A message that repeats a fact you have since forgotten is listed too if its facts are missing, and extracting it stores the fact again. Try them again on their own, and leave the recent ones, which a turn may still be working on: extracting such a one as well costs a second call:
 
 ```python
 for event in memory.failed_extractions("alice"):
