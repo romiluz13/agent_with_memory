@@ -2,7 +2,7 @@
 
 Memory for LangChain agents, on LangGraph and MongoDB. People read this code to learn from it, so keep it small and clear.
 
-Version 2 is being built on the `v2` branch. Version 1 is at the tag `v1`; nothing from it is reused.
+This is version 2. Version 1 is at the tag `v1`; nothing from it is reused.
 
 ## Commands
 
