@@ -163,7 +163,7 @@ def test_a_config_memory_did_not_make_is_refused(chat: Chat, thread_id: str) -> 
     ("user", "conversation"), [("", "trip"), ("alice", ""), ({"$ne": ""}, "trip")]
 )
 def test_a_config_needs_a_user_and_a_conversation(chat: Chat, user: Any, conversation: str) -> None:
-    with pytest.raises(ValueError, match="user and a conversation"):
+    with pytest.raises(ValueError, match="a non-empty string"):
         chat.memory.config(user, conversation)
 
 
