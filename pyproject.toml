@@ -13,6 +13,9 @@ dependencies = [
     "pymongo>=4.20.3",
 ]
 
+[project.urls]
+Repository = "https://github.com/romiluz13/agent_with_memory"
+
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
@@ -26,9 +29,13 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 [tool.mypy]
 strict = true
 files = ["src", "tests"]
+# The sample project is typed as such projects are.
+exclude = ["tests/sample_app/", "tests/sample_reference/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A project for an agent to work on, and what judges it: each is run on its own.
+norecursedirs = ["sample_*"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"

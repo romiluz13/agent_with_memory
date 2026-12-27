@@ -19,6 +19,8 @@ git clone -b v2 https://github.com/romiluz13/agent_with_memory && cd agent_with_
 pip install . langchain-anthropic
 ```
 
+Instructions for a coding agent are in [INSTALL_FOR_AGENTS.md](INSTALL_FOR_AGENTS.md).
+
 The example uses Claude, so set `ANTHROPIC_API_KEY` in your environment. Start MongoDB with `docker compose up -d --wait` in a clone of this repository, or use your own, then add one middleware and the checkpointer that comes with it:
 
 ```python
@@ -50,7 +52,7 @@ The second request carries the fact and the time it was said. The first run also
 
 A call may hold several user messages. Each is stored and gives its own facts. A search is for all of them together, and the last one carries the facts, because the reply follows it.
 
-Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it. If a tool calls another agent, give that one a config from `memory.config` too, not the tool's own.
+Always get the config from `memory.config(user, conversation)`. It keeps users apart, and the middleware refuses a thread id of any other form. The user name is not authentication, so check who is calling before you use it. `memory.config` refuses a user that is `None`, empty or not a string, so never `str()` an id that may be missing: `str(None)` is one user for everybody without one. If a tool calls another agent, give that one a config from `memory.config` too, not the tool's own.
 
 Put `UserMemoryMiddleware` before any middleware that adds a message. Otherwise that message can be taken for the user's.
 
@@ -338,7 +340,7 @@ for event in memory.failed_extractions("alice"):
 
 `extract` raises if it fails again. A message that the model refused stays in `failed_extractions`, and asking again costs again and most likely ends the same, so a job that runs often should remember those that raised `ModelRefusalError` (from `langchain_core.exceptions`) and skip them. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
 
-A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, so do not send that message again as a failed one. The LangGraph thread is only a cache of these events: if you delete it, if memory fails before a turn begins, or if two turns ran at once, the conversation goes on from the turns that have a reply, as plain text without tool calls. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
+A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, so do not send that message again as a failed one. The LangGraph thread is only a cache of these events: if you delete it, if memory fails before a turn begins, or if two turns ran at once, the conversation goes on from the turns that have a reply, as plain text without tool calls. So show a user their history from `memory.events`, not from the thread. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
 
 ## When a user does not wait
 
