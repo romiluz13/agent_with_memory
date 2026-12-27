@@ -338,8 +338,8 @@ def test_a_turn_without_a_reply_is_not_shown_as_answered(
     [
         (
             "refusal",
-            "Claude stopped here: it refused halfway. It may go on refusing here, "
-            "so start a new one.",
+            "Claude stopped here: it refused halfway. "
+            "It may go on refusing in this conversation, so start a new one.",
         ),
         ("max_tokens", "Claude stopped here."),
     ],

@@ -193,6 +193,36 @@ def test_without_a_forget_it_stores_what_a_mongodbsaver_stores(
     assert kept[0] == kept[1] and counts[0] == counts[1]
 
 
+@pytest.mark.parametrize("late", ["checkpoint", "writes"])
+def test_what_langgraph_writes_after_a_forget_is_taken_back(
+    chat: Chat, db: Database[Document], late: str
+) -> None:
+    """Each kind of write alone, because LangGraph may write either of them last."""
+    chat.say("I live in Paris.")
+    config = chat.memory.config("alice", "first")
+    config["configurable"]["checkpoint_ns"] = ""
+    found = chat.saver.get_tuple(config)  # As a run begins.
+    assert found
+
+    def write() -> None:
+        if late == "checkpoint":
+            versions = found.checkpoint["channel_versions"]
+            chat.saver.put(config, found.checkpoint, found.metadata, versions)
+        else:
+            named = {**config["configurable"], "checkpoint_id": found.checkpoint["id"]}
+            chat.saver.put_writes({"configurable": named}, [("said", "Paris")], "a task")
+
+    for name in ("checkpoints", "checkpoint_writes"):
+        db[name].delete_many({})
+    write()
+    assert places_holding("Paris", db) - {"memory.text", "memory.statement"}, "the scan is blind"
+    chat.memory.forget_user("alice")
+
+    write()
+
+    assert places_holding("Paris", db) == set()
+
+
 def test_callers_see_their_own_thread_ids_and_can_use_the_state_methods(chat: Chat) -> None:
     config = chat.memory.config("alice", "first")
     chat.say("Hello")
