@@ -165,7 +165,7 @@ def prose() -> str:
 
 
 def test_the_readme_is_short() -> None:
-    assert len(README.read_text().split()) <= 1850
+    assert len(README.read_text().split()) <= 1950
 
 
 def test_the_readme_opens_with_the_promise_the_recording_the_demo_and_then_the_install() -> None:
@@ -176,9 +176,10 @@ def test_the_readme_opens_with_the_promise_the_recording_the_demo_and_then_the_i
         "Agent memory your users can see, fix and delete.",
     )
     assert promise == (
+        "For LangChain agents, on MongoDB. "
         "Delete removes the fact, the messages it came from and the LangGraph checkpoints that "
         "held them. You see the replies that this fact or its message could have shaped, and "
-        "choose which to keep. The database's log and backups keep older copies for a while. "
+        "choose which to keep. MongoDB's log and backups keep older copies for a while. "
         "[Run the check and see.](#check-it-on-your-setup)"
     )
     places = [
@@ -208,6 +209,7 @@ def test_the_readme_works_inside_the_wheel_where_a_relative_link_is_dead() -> No
 MUST_SAY = (
     "in their next one, and to nobody else",
     "tried on Linux only",
+    "It connects at once",
     "It replaces version 1",
     "not from PyPI: the name there is not ours",
     "one `Memory` collection in a database",

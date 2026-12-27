@@ -2,7 +2,7 @@
 
 Agent memory your users can see, fix and delete.
 
-Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see the replies that this fact or its message could have shaped, and choose which to keep. The database's log and backups keep older copies for a while. [Run the check and see.](#check-it-on-your-setup)
+For LangChain agents, on MongoDB. Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see the replies that this fact or its message could have shaped, and choose which to keep. MongoDB's log and backups keep older copies for a while. [Run the check and see.](#check-it-on-your-setup)
 
 [See it first](#see-it-first), with one command and no API key, or [add it to your agent](#use-it).
 
@@ -43,7 +43,7 @@ It has been tried on Linux only. It replaces version 1, which stays at the tag `
 - Nothing tells you who the user is, or your app only ever has one conversation.
 - Memory would decide who may do what.
 - A second model call for each message is too slow or too expensive.
-- Your app is far from its database. One turn sends MongoDB about 47 commands, and 59 with one tool call.
+- Your app is far from its database. One turn sends MongoDB about 47 commands, and 59 with one tool call. With both on one computer that took about 30 ms, the model not counted.
 
 LangGraph's MongoDBStore keeps the latest value of a key. We need the history of a fact, search by words and meaning together, and deletion with the messages behind it.
 
@@ -51,13 +51,15 @@ LangGraph alone can also remove a message from all checkpoints. Read the message
 
 ## Use it
 
-Install from this address, not from PyPI: the name there is not ours. With uv, write it into `dependencies` by hand, because `uv add` writes the bare name. There are [instructions for coding agents](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/INSTALL_FOR_AGENTS.md).
+Install from this address, not from PyPI: the name there is not ours. `uv add` writes the bare name, and keeps the address where only uv reads it. So write the part in quotes into `dependencies` by hand. There are [instructions for coding agents](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/INSTALL_FOR_AGENTS.md).
 
 ```bash
 pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.0.0" langchain-anthropic
 ```
 
-The example needs an Anthropic key, and costs a little. Start MongoDB with `docker compose up -d --wait` in the clone, or use your own:
+The example needs an Anthropic key, and costs a little. Without a key, use one of LangChain's fake chat models that answers with an `AIMessage`, and [a small extractor of your own](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/recall-and-search.md#write-your-own-extractor).
+
+Start MongoDB with `docker compose up -d --wait` in the clone, or use your own. `docker compose down -v` removes it with its data.
 
 ```python
 from langchain.agents import create_agent
@@ -84,9 +86,10 @@ agent.invoke({"messages": [HumanMessage("I live in Paris.")]}, memory.config("al
 agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config("alice", "second"))
 ```
 
+- **Screen:** there is no screen for your users. Build "see" and "delete" yourself. `delete_thread` does not delete a conversation: it comes back.
+- **Saver:** only `memory.saver()` works. It connects at once, so MongoDB must be up when your app starts.
 - **Order:** put `UserMemoryMiddleware` before any middleware that adds a message. Otherwise that message counts as the user's.
 - **Config:** always use `memory.config(user, conversation)`. It is not authentication. Never `str()` a user id that may be missing.
-- **Saver:** only `memory.saver()` works.
 - **Async:** `ainvoke` works, and `Memory` still takes a `MongoClient`.
 - **Database:** have one `Memory` collection in a database. A forget in one also deletes the user's threads of another.
 - **Indexes:** without `create_indexes()`, only the newest facts are recalled.
@@ -94,7 +97,6 @@ agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config(
 - **History:** send only the new message. Show a user their history from `memory.events`, not from the thread. Give instructions with `system_prompt`. A conversation has no branches, so there is no "edit my message": a call with an earlier checkpoint raises.
 - **Other middleware:** use none that rewrites messages already sent, such as `ContextEditingMiddleware`. Claude may refuse the request.
 - **Approvals:** answer by the id of what waits, and remove the button after one click. Otherwise a tool may run [twice, or for the wrong turn](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/conversations.md#approvals).
-- **Screen:** there is no screen for your users. Build "see" and "delete" yourself. `delete_thread` does not delete a conversation: it comes back.
 
 ## What is saved
 
@@ -118,7 +120,7 @@ memory.failed_extractions("alice")  # to try again: remembering.extract(user, ev
 [paris] = memory.current_facts("alice")
 rome = memory.correct("alice", paris.id, "I live in Rome.")  # in the user's words, no model
 memory.fact_history("alice", rome.id)  # with dates
-memory.restore("alice", paris.id)  # both are current now
+memory.restore("alice", paris.id)  # if replacing was wrong: both are current now
 
 preview = memory.preview("alice", paris.id)  # a fact or a message; deletes nothing
 preview.messages, preview.replies  # what goes, and replies that may repeat it
