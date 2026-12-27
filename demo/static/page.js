@@ -54,6 +54,8 @@ function trouble(message) {
   $('#trouble').hidden = !message;
   $('#trouble p').textContent = message || '';
 }
+// The notice goes with the next good read, if it told of a failed one or the person has gone on since.
+let outdated = false;
 
 async function refresh() {
   const mine = ++reads;
@@ -62,6 +64,7 @@ async function refresh() {
     if (mine < drawn) return true; // A later read came first, and it knows more.
     [drawn, state] = [mine, next];
   } catch (error) {
+    outdated = true;
     trouble(said(error));
     if (!state) {
       $('#notice').textContent = '';
@@ -69,7 +72,8 @@ async function refresh() {
     }
     return false;
   }
-  trouble('');
+  if (outdated) trouble('');
+  outdated = false;
   if (!conversation) show(state.turns.at(-1)?.conversation ?? crypto.randomUUID());
   for (const turn of state.turns) {
     unsent.delete(turn.id);
@@ -98,6 +102,7 @@ function names() {
 }
 
 async function act(action, body, failed = trouble) {
+  outdated = true;
   try {
     const answer = await (await ask(action, body)).json();
     await refresh();
@@ -110,6 +115,7 @@ async function act(action, body, failed = trouble) {
 
 // The id is made here, before sending, so that a retry is the same message.
 async function send(text, { id = crypto.randomUUID(), fail = '', to = conversation } = {}) {
+  outdated = true;
   problems.delete(id);
   if (fail) askedToFail.add(id); else askedToFail.delete(id);
   if (!state?.turns.some((turn) => turn.id === id)) unsent.set(id, { id, text, conversation: to }); // Else it stands.
@@ -525,7 +531,7 @@ $('#say').addEventListener('submit', (event) => {
   send(text, { fail: takeFail() });
 });
 for (const b of document.querySelectorAll('nav button')) b.addEventListener('click', () => view(b.dataset.view));
-$('#trouble button').addEventListener('click', refresh);
+$('#trouble button').addEventListener('click', () => { outdated = true; refresh(); });
 $('#start-over').addEventListener('click', () => {
   const start = $('#start-over');
   const no = () => { $('#over').replaceChildren(start); start.disabled = onWay > 0; start.focus(); };
