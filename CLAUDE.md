@@ -59,7 +59,7 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 
 ## The demo
 
-`demo/` is one page on the real package with a scripted model and extractor, which `uv run --no-dev demo` starts, or with Claude, with `--claude`. It is not in the package, and imports only what `__init__` exports, and the count of `raw_look.py`. Keep it small enough to read: at most 430 lines of Python without `models.py` and what only `--claude` needs, one HTML, one CSS and one JS file, no build step, nothing from another host.
+`demo/` is one page on the real package with a scripted model and extractor, which `uv run --no-dev demo` starts, or with Claude, with `--claude`. It is not in the package, and imports only what `__init__` exports, and the count of `raw_look.py`. Keep it small enough to read: at most 650 lines of Python in all, one HTML, one CSS and one JS file, no build step, nothing from another host.
 
 - A `Talker` is who replies and extracts, and what the page says of them: `scripted.py` has the scripted one, `models.py` makes the one of Claude. The scripted model answers from the request that it was sent, so a reply holds a fact only if memory sent it. `actions.py` is what the page can do, `web.py` the HTTP server, `__main__.py` the command.
 - The page keeps no memory of its own: it makes a message's id before it sends it, and reads the whole state again after each action. A turn is read to its end also if its page is gone.

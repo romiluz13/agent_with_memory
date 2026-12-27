@@ -144,8 +144,14 @@ class Search:
             try:
                 self._missing = self._not_ready()
             except PyMongoError as error:
+                if may_not_list(error):
+                    self._missing = set()  # Else nothing is searched, and the log asks for them.
+                    logger.warning(
+                        "This user may not list search indexes, so nobody can tell "
+                        "whether they are ready"
+                    )
                 # A time out is an `OperationFailure` too, and no answer.
-                if error.timeout or not isinstance(error, OperationFailure):
+                elif error.timeout or not isinstance(error, OperationFailure):
                     logger.exception("Could not look for the search indexes")
                     return set()
         if self._missing and not self._warned:
@@ -162,6 +168,11 @@ class Search:
     def _not_ready(self) -> set[str]:
         ready = {i["name"] for i in self._collection.list_search_indexes() if i["queryable"]}
         return {kind for kind in self._kinds if INDEXES[kind] not in ready}
+
+
+def may_not_list(error: Exception) -> bool:
+    """MongoDB says 13, and Atlas 8000, which it also says of other things."""
+    return getattr(error, "code", None) in (13, 8000) and "listSearchIndexes" in str(error)
 
 
 def _names(kinds: set[str]) -> str:

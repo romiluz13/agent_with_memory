@@ -135,7 +135,7 @@ class _Check:
             verdict, detail = "FAIL", str(found)
         except Exception as error:
             lost = _lost(error)
-            verdict = "UNKNOWN" if lost else "FAIL"
+            verdict = "UNKNOWN" if lost or search.may_not_list(error) else "FAIL"
             detail = "no answer in time: run the check again" if lost else _named(error)
         if verdict == "PASS":
             self.passed.add(name)

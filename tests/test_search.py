@@ -357,6 +357,42 @@ def test_a_mongodb_that_refuses_to_list_search_indexes_does_not_end_the_turn(
     assert "create_indexes()" in warning.message
 
 
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (13, "not authorized to execute command { pipeline: [ { $listSearchIndexes: {} } ] }"),
+        (8000, "user is not allowed to do action [listSearchIndexes] on [app.memory]"),
+    ],
+    ids=["MongoDB", "Atlas"],
+)
+def test_a_user_who_may_not_list_search_indexes_still_searches(
+    chat: Chat,
+    db: Database[Document],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    code: int,
+    message: str,
+) -> None:
+    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
+    wait_for_search(db)
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise OperationFailure(message, code)
+
+    monkeypatch.setattr(Collection, "list_search_indexes", refuse)
+    chat = Chat(Memory(db["memory"]))
+    caplog.clear()
+
+    assert "Allergic to shellfish" in chat.recalled("Shellfish")
+    assert "Allergic to shellfish" in chat.recalled("Shellfish")
+
+    assert receipt(chat).search == "text"
+    [warning] = caplog.records
+    assert warning.message == (
+        "This user may not list search indexes, so nobody can tell whether they are ready"
+    )
+
+
 @pytest.mark.both_rankings
 def test_with_indexes_there_is_no_warning(
     chat_with_vectors: Chat, caplog: pytest.LogCaptureFixture

@@ -1268,3 +1268,18 @@ def test_the_next_check_removes_the_users_of_one_that_was_killed(
     run(memory, capsys)
 
     assert all_documents(db) == before
+
+
+def test_a_user_who_may_not_list_search_indexes_gets_unknown_and_not_fail(
+    db: Database[Document], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory = used(db)
+
+    def refuse() -> None:
+        raise OperationFailure("not authorized to execute $listSearchIndexes", 13)
+
+    monkeypatch.setattr(memory._collection, "list_search_indexes", refuse)
+
+    code, verdicts, printed = run(memory, capsys)
+
+    assert (verdicts["indexes"], verdicts["search"], code) == ("UNKNOWN", "UNKNOWN", 3), printed
