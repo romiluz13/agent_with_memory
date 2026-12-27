@@ -14,7 +14,7 @@ from pathlib import Path
 
 from actions import Demo
 from pymongo import MongoClient
-from pymongo.errors import ConnectionFailure, PyMongoError
+from pymongo.errors import ConfigurationError, ConnectionFailure, PyMongoError
 from scripted import SCRIPTED, Talker
 from web import Server
 
@@ -68,11 +68,15 @@ def talking(asked: argparse.Namespace, anthropic: Mapping[str, str]) -> Talker:
         talker = claude(os.environ["ANTHROPIC_API_KEY"], **anthropic)
     if asked.atlas:
         where = (
-            "Your messages and facts are stored in your Atlas, where Voyage AI makes vectors "
-            "of the facts and of what you ask. That can cost you money."
+            "Your messages, the replies and the facts are stored in your Atlas. Voyage AI makes "
+            "vectors of the facts there, and of each message once you have more than 20 facts. "
+            "That can cost you money."
         )
-        reach = f"{talker.out_of_reach} Nor what Voyage AI has received."
-        return replace(talker, notice=f"{talker.notice} {where}", out_of_reach=reach)
+        return replace(
+            talker,
+            notice=f"{talker.notice} {where}",
+            out_of_reach=f"{talker.out_of_reach} Nor what Voyage AI has received.",
+        )
     if asked.claude:
         words = "Search by words. Search by meaning needs Atlas."
         return replace(talker, notice=f"{talker.notice} {words}")
@@ -100,6 +104,8 @@ def main(arguments: Sequence[str] = (), **anthropic: str) -> None:
         # What is after the password and before the database, so that neither is shown.
         host = uri.partition("://")[2].rpartition("@")[2].split("/")[0].split("?")[0]
         if asked.atlas:
+            if "@" not in uri:  # What stands for the host may then be a password that was cut.
+                host = "your MONGODB_URI"
             print(f"Storing in your database {name} at {host}.", flush=True)
         try:
             # For a whole operation, retries included: a paused container is said after this long.
@@ -110,10 +116,13 @@ def main(arguments: Sequence[str] = (), **anthropic: str) -> None:
             sys.exit(f"The search indexes are not ready. {why}. Run the command again.")
         except ConnectionFailure:
             sys.exit(f"Cannot reach the database at {host}. Is it running, and may you connect?")
+        except ConfigurationError:  # Also a name that does not exist.
+            sys.exit(f"Cannot use the address of the database at {host}. Is MONGODB_URI right?")
         except (PyMongoError, ValueError) as why:  # Their words may hold the address.
             refused = f"The database at {host} refused the demo ({type(why).__name__})."
-            sys.exit(f"{refused} Check the address, the user and what the user may do.")
-        demo = Demo(memory, talker=talker, stopped=client[name]["stopped"])
+            check = "Check the user, what the user may do, and how many search indexes your cluster"
+            sys.exit(f"{refused} {check} allows.")
+        demo = Demo(memory, client[name]["stopped"], talker=talker)
         server = listen(demo, PORT)
         print(f"\nOpen http://127.0.0.1:{server.server_port}\nStop with Ctrl-C.", flush=True)
         server.serve_forever()

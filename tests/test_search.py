@@ -393,6 +393,28 @@ def test_a_user_who_may_not_list_search_indexes_still_searches(
     )
 
 
+def test_atlas_refusing_something_else_is_not_taken_for_the_list_of_indexes(
+    chat: Chat,
+    db: Database[Document],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    add_facts(chat, "Allergic to shellfish", *(f"Owns book {n}" for n in range(20)))
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise OperationFailure("user is not allowed to do action [find] on [app.memory]", 8000)
+
+    monkeypatch.setattr(Collection, "list_search_indexes", refuse)
+    chat = Chat(Memory(db["memory"]))
+    caplog.clear()
+
+    chat.recalled("Shellfish")
+
+    assert receipt(chat).search == "unavailable"
+    [warning] = caplog.records
+    assert "create_indexes()" in warning.message
+
+
 @pytest.mark.both_rankings
 def test_with_indexes_there_is_no_warning(
     chat_with_vectors: Chat, caplog: pytest.LogCaptureFixture

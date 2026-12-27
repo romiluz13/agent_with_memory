@@ -9,15 +9,21 @@ import sys
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from typing import Any
 
 import pytest
 from actions import Demo
+from anthropic import Anthropic, DefaultHttpxClient
 from claude_stand_in import Answer, Fail, Payload, Reply, StandIn, answers, said, stand_in, thought
 from conftest import MONGODB_URI, Document, weather
 from models import claude
 from pymongo.database import Database
+from pymongo.errors import (
+    ConfigurationError,
+    OperationFailure,
+    ServerSelectionTimeoutError,
+)
 from test_demo import Page
 from web import Server
 
@@ -172,13 +178,15 @@ def test_the_page_of_claude_says_where_the_words_go(command: Command) -> None:
     ("status", "type_", "in_stream", "sentence", "tries"),
     [
         (401, "authentication_error", False, "did not accept the API key", 1),
-        (400, "invalid_request_error", False, "refused the request", 1),
-        (429, "rate_limit_error", False, "reached its limit at Anthropic", 3),
-        (529, "overloaded_error", False, "is overloaded", 3),
+        (400, "invalid_request_error", False, "refused the request, or a spend limit is", 1),
+        (402, "billing_error", False, "could not bill your account", 1),
+        (429, "rate_limit_error", False, "reached a rate limit or a spend limit", 1),
+        (529, "overloaded_error", False, "is overloaded", 1),
         (529, "overloaded_error", True, "is overloaded", 1),
-        (500, "api_error", False, "answered with an error 500", 3),
+        (500, "api_error", False, "answered with an error 500.", 1),
+        (500, "api_error", True, "answered with an error (api_error).", 1),
     ],
-    ids=["401", "400", "429", "529", "529 in the stream", "500"],
+    ids=["401", "400", "402", "429", "529", "529 in the stream", "500", "500 in the stream"],
 )
 def test_an_error_of_anthropic_is_one_sentence_of_ours_and_theirs_on_the_page_only(
     command: Command,
@@ -201,9 +209,12 @@ def test_an_error_of_anthropic_is_one_sentence_of_ours_and_theirs_on_the_page_on
         chatting(command, server, visit)
 
     assert len(server.requests) == tries
+    print("printed")  # So that the scan below is shown to find what is printed and logged.
+    logging.getLogger("anthropic").warning("logged")
     terminal = capsys.readouterr()
-    assert CLAUDE_SAYS not in terminal.out + terminal.err + caplog.text
-    assert KEY not in terminal.out + terminal.err + caplog.text
+    seen = terminal.out + terminal.err + caplog.text
+    assert "printed" in seen and "logged" in seen
+    assert CLAUDE_SAYS not in seen and KEY not in seen
 
 
 def test_anthropic_that_cannot_be_reached_is_said(command: Command) -> None:
@@ -216,22 +227,37 @@ def test_anthropic_that_cannot_be_reached_is_said(command: Command) -> None:
     command.run(visit, "--claude", url="http://127.0.0.1:1")
 
 
+@pytest.mark.parametrize(
+    ("status", "type_", "sentence"),
+    [
+        (400, "invalid_request_error", "refused the request, or a spend limit is"),
+        (401, "authentication_error", "did not accept the API key"),
+        (429, "rate_limit_error", "a rate limit or a spend limit"),
+        (529, "overloaded_error", "is overloaded"),
+        (500, "api_error", "could not be asked for facts"),
+    ],
+)
 def test_a_fact_whose_saving_anthropic_refused_can_be_saved_again(
-    command: Command, capsys: pytest.CaptureFixture[str]
+    command: Command,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    type_: str,
+    sentence: str,
 ) -> None:
     refusing = True
 
     def answer(request: Payload) -> Reply | Fail:
         if refusing and "format" in request.get("output_config", {}):
-            return Fail(429, "rate_limit_error", CLAUDE_SAYS)
+            return Fail(status, type_, CLAUDE_SAYS)
         return extracts(request)
 
     def visit(page: Page) -> None:
         nonlocal refusing
         page.say(OSLO)
         assert turn(page)["not_saved"]
-        status, _, body = page.request("POST", "/api/extract", {"id": turn(page)["id"]})
-        assert (status, "RateLimitError" in body) == (400, True), body
+        answered, _, body = page.request("POST", "/api/extract", {"id": turn(page)["id"]})
+        assert (answered, sentence in body) == (400, True), body
+        assert "Error" not in body
         refusing = False
         page.post("extract", id=turn(page)["id"])
         assert page.facts() == [OSLO]
@@ -242,11 +268,44 @@ def test_a_fact_whose_saving_anthropic_refused_can_be_saved_again(
     assert "Traceback" not in capsys.readouterr().err
 
 
+def test_the_page_is_read_while_a_fact_is_saved_again(command: Command) -> None:
+    saving, let_go = Event(), Event()
+    tries = 0
+
+    def answer(request: Payload) -> Reply | Fail:
+        nonlocal tries
+        if "format" in request.get("output_config", {}):
+            tries += 1
+            if tries == 1:
+                return Fail(429, "rate_limit_error", CLAUDE_SAYS)
+            saving.set()
+            assert let_go.wait(20)
+        return extracts(request)
+
+    def visit(page: Page) -> None:
+        page.say(OSLO)
+        again = Thread(target=page.post, args=("extract",), kwargs={"id": turn(page)["id"]})
+        again.start()
+        assert saving.wait(10)
+        read = Thread(target=page.state)
+        read.start()
+        read.join(5)
+        waited = read.is_alive()
+        let_go.set()
+        again.join()
+        read.join()
+        assert not waited, "the page waited for Claude"
+        assert page.facts() == [OSLO]
+
+    with stand_in(answer) as server:
+        chatting(command, server, visit)
+
+
 @pytest.mark.parametrize(
     ("content", "stop_reason", "sentence"),
     [
         ([], "refusal", "Claude refused to answer. Your message is kept."),
-        ([thought()], "max_tokens", "cut off before it began. Your message is kept."),
+        ([thought()], "max_tokens", "cut off before it answered. Your message is kept."),
     ],
     ids=["a refusal", "cut off while thinking"],
 )
@@ -274,13 +333,25 @@ def test_a_turn_without_a_reply_is_not_shown_as_answered(
         chatting(command, server, visit)
 
 
-@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
-def test_a_reply_that_claude_stopped_is_marked(command: Command, stop_reason: str) -> None:
+@pytest.mark.parametrize(
+    ("stop_reason", "mark"),
+    [
+        (
+            "refusal",
+            "Claude stopped here: it refused halfway. It may go on refusing here, "
+            "so start a new one.",
+        ),
+        ("max_tokens", "Claude stopped here."),
+    ],
+)
+def test_a_reply_that_claude_stopped_is_marked(
+    command: Command, stop_reason: str, mark: str
+) -> None:
     def visit(page: Page) -> None:
         page.say(OSLO)
 
         assert turn(page)["reply"] == "Half an ans"
-        assert turn(page)["stopped"] and not turn(page)["failed"]
+        assert (turn(page)["stopped"], turn(page)["failed"]) == (mark, False)
 
     with stand_in(replies([thought(), said("Half an ans")], stop_reason)) as server:
         chatting(command, server, visit)
@@ -297,9 +368,19 @@ def test_nothing_in_the_environment_takes_the_words_elsewhere(
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "another-token")
     monkeypatch.setenv("LANGSMITH_GATEWAY", "true")
+    others = "Authorization: Bearer someone-elses\nX-Api-Key: someone-elses\nX-Gateway: secret"
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", others)
     # As `ANTHROPIC_LOG=debug` leaves the loggers.
     for logger in ("anthropic", "httpx2"):
         caplog.set_level(logging.DEBUG, logger=logger)
+
+    with stand_in() as probe:  # A client that is left alone logs the words: the scan finds them.
+        http = DefaultHttpxClient(trust_env=False)
+        alone = Anthropic(api_key=KEY, base_url=probe.url, http_client=http)
+        hello: Any = [{"role": "user", "content": OSLO}]
+        alone.messages.create(model="claude-haiku-5-5", max_tokens=10, messages=hello)
+    assert OSLO in caplog.text
+    caplog.clear()
 
     def visit(page: Page) -> None:
         assert page.reply(OSLO) == "Noted."
@@ -307,6 +388,7 @@ def test_nothing_in_the_environment_takes_the_words_elsewhere(
     with stand_in(extracts) as server:
         chatting(command, server, visit)
 
+    assert not any({"x-api-key", "x-gateway"} & headers.keys() for headers in server.headers)
     assert {headers["authorization"] for headers in server.headers} == {f"Bearer {KEY}"}
     assert OSLO not in caplog.text
 
@@ -319,7 +401,7 @@ def test_claude_is_asked_at_anthropics_own_address(monkeypatch: pytest.MonkeyPat
     client = chat.client  # type: ignore[attr-defined]
 
     assert str(client.base_url) == "https://api.anthropic.com"
-    assert (client.timeout, client.max_retries) == (30, 2)
+    assert (client.timeout, client.max_retries) == (30, 0)
     assert client._open_telemetry["traces"]["enabled"] is False
 
 
@@ -376,7 +458,10 @@ def test_with_atlas_search_by_meaning_is_on_and_the_address_is_said_without_the_
     assert "database agent_with_memory_demo at cluster0.example.net." in out
     assert "someone" not in out and "cr#t" not in out and "docker" not in out
     assert (command.opened, given, command.started) == ([uri], ["voyage-4"], 0)
-    assert "in your Atlas" in seen[0]["notice"] and "cost you money" in seen[0]["notice"]
+    notice = seen[0]["notice"]
+    assert "in your Atlas" in notice and "cost you money" in notice
+    assert "messages, the replies and the facts are stored" in notice
+    assert "each message once you have more than 20 facts" in notice
     assert "Search by meaning needs Atlas" not in seen[0]["notice"]
     assert "Voyage AI has received" in seen[0]["out_of_reach"]
 
@@ -395,10 +480,76 @@ def test_a_database_that_cannot_be_reached_is_named_in_plain_words(
     command = runpy.run_path(str(DEMO / "__main__.py"), run_name="demo_command")
     monkeypatch.setenv("MONGODB_URI", uri)
 
+    def serve(demo: Demo, port: int) -> Server:
+        raise AssertionError("it went on to serve")  # And would never end.
+
+    monkeypatch.setitem(command["main"].__globals__, "listen", serve)
+
     with pytest.raises(SystemExit) as stop:
         command["main"](["--atlas"])
 
     assert sentence in str(stop.value) and "secret" not in str(stop.value)
+
+
+@pytest.mark.parametrize(
+    "uri", ["mongodb+srv://someone:secret", "mongodb://someone:1234", "mongodb://db.example"]
+)
+def test_an_address_that_may_hold_a_password_is_not_shown(
+    db: Database[Document],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    uri: str,
+) -> None:
+    command = Command(monkeypatch, {"agent_with_memory_demo": db})
+    atlas(command, monkeypatch, uri)
+
+    command.run(lambda page: None, "--atlas")
+
+    out = capsys.readouterr().out
+    assert "database agent_with_memory_demo at your MONGODB_URI." in out
+    assert "secret" not in out and "1234" not in out
+
+
+@pytest.mark.parametrize(
+    ("error", "sentence"),
+    [
+        (ConfigurationError("secret"), "Cannot use the address of the database at db.example."),
+        (OperationFailure("secret", 8000), "how many search indexes your cluster allows"),
+    ],
+    ids=["no such name", "refused"],
+)
+def test_the_drivers_own_words_of_an_error_are_not_shown(
+    command: Command, monkeypatch: pytest.MonkeyPatch, error: Exception, sentence: str
+) -> None:
+    def fail(self: Memory) -> None:
+        raise error
+
+    monkeypatch.setattr(Memory, "create_indexes", fail)
+    monkeypatch.setenv("MONGODB_URI", "mongodb+srv://someone:pw@db.example")
+
+    with pytest.raises(SystemExit) as stop:
+        command.run(lambda page: None, "--atlas", "--claude")
+
+    assert sentence in str(stop.value) and "secret" not in str(stop.value)
+
+
+def test_a_lost_atlas_is_not_said_to_be_a_container(
+    db: Database[Document], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command = Command(monkeypatch, {"agent_with_memory_demo": db})
+    atlas(command, monkeypatch, "mongodb://someone:pw@db.example")
+
+    def lost(*arguments: object) -> None:
+        raise ServerSelectionTimeoutError("secret")
+
+    def visit(page: Page) -> None:
+        monkeypatch.setattr(Memory, "current_facts", lost)
+        status, _, body = page.request("GET", "/api/state")
+        assert status == 503
+        assert "MongoDB did not answer. Is it running?" in body
+        assert "container" not in body and "secret" not in body
+
+    command.run(visit, "--atlas")
 
 
 def test_an_index_that_is_not_ready_is_named_in_plain_words(

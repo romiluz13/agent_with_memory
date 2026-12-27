@@ -264,7 +264,7 @@ function drawTurn(turn, where) {
       button('Try again', retry, { 'data-key': `retry-${turn.id}` })),
     turn.reply && el('div', { class: 'reply' },
       el('p', {}, turn.reply),
-      turn.stopped && el('p', { class: 'receipt' }, 'Claude stopped here.'),
+      turn.stopped && el('p', { class: 'receipt' }, turn.stopped),
       receipt(turn, where)),
     !turn.reply && !turn.failed && !turn.working && el('p', { class: 'receipt' }, 'The reply to this was deleted.'),
     problem && !turn.failed && el('p', { class: 'wrong-turn' }, problem),

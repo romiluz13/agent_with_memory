@@ -90,7 +90,8 @@ class Talker:
     wrong: str | None = None  # The sentence that is saved wrongly on purpose.
     errors: tuple[type[Exception], ...] = ()  # Of the model, to be said on the page.
     said: Callable[[BaseException], str | None] = lambda error: None
-    stops: Mapping[str, str] = MappingProxyType({})  # Why a reply ended short, and what to say.
+    # Why a turn ended short, and what to say without a reply and under one.
+    stops: Mapping[str, tuple[str, str]] = MappingProxyType({})
 
 
 SCRIPTED = Talker(

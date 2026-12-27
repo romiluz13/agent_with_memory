@@ -59,7 +59,7 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 
 ## The demo
 
-`demo/` is one page on the real package with a scripted model and extractor, which `uv run --no-dev demo` starts, or with Claude, with `--claude`. It is not in the package, and imports only what `__init__` exports, and the count of `raw_look.py`. Keep it small enough to read: at most 650 lines of Python in all, one HTML, one CSS and one JS file, no build step, nothing from another host.
+`demo/` is one page on the real package with a scripted model and extractor, which `uv run --no-dev demo` starts, or with Claude, with `--claude`. It is not in the package, and imports only what `__init__` exports, and the count of `raw_look.py`. Keep it small enough to read: at most 660 lines of Python in all, one HTML, one CSS and one JS file, no build step, nothing from another host.
 
 - A `Talker` is who replies and extracts, and what the page says of them: `scripted.py` has the scripted one, `models.py` makes the one of Claude. The scripted model answers from the request that it was sent, so a reply holds a fact only if memory sent it. `actions.py` is what the page can do, `web.py` the HTTP server, `__main__.py` the command.
 - The page keeps no memory of its own: it makes a message's id before it sends it, and reads the whole state again after each action. A turn is read to its end also if its page is gone.
@@ -99,7 +99,7 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - Recall gives facts, never messages. The search indexes read `statement` and `embedding`, and only facts have these fields. Never give another kind of document one of them: with vectors made by MongoDB, whoever uses the package would pay for a vector of each.
 - The search indexes lag. Each search therefore filters by user, kind and currency, fetches more than it needs, and matches the same filter again on the documents as they are now.
 - A search has one time limit for all it does in MongoDB, the second try included. A timeout or a lost connection is a failure like any other. The second try, by words, is for errors: a hang leaves no time for it. An embeddings object is outside the limit.
-- Missing search indexes are logged in the first turn of a process. A turn with nothing to search tries the look once in a process. A search looks again as long as it has not found them all ready.
+- Missing search indexes are logged in the first turn of a process. A turn with nothing to search tries the look once in a process. A search looks again as long as it has not found them all ready. A role that may not list search indexes is the exception: the log says so once, nobody looks again, and every search is tried, so a receipt may say "text" although the index is missing and nothing was searched.
 - An error of an embeddings object is logged by its type only, because it may repeat the text.
 - One ranking runs by itself, without `$rankFusion`, which MongoDB 8.0 may refuse. Where both are asked and it is refused, search remembers that, says so once and makes no more vectors for questions. `check` then says that it searches by words.
 - Search may fail, lack its indexes or lack its vectors. The turn then goes on with what is left: text search if only vectors fail, otherwise the newest. The log and the receipt say so.

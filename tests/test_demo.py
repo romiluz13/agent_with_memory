@@ -109,7 +109,7 @@ def spy(seen: list[object], reply: Any) -> Any:
 
 @pytest.fixture
 def demo(db: Database[Document]) -> Demo:
-    return Demo(Memory(db["memory"]), delay=0)
+    return Demo(Memory(db["memory"]), db["stopped"], delay=0)
 
 
 @pytest.fixture
@@ -394,9 +394,12 @@ def test_no_trace_leaves_this_computer(
     monkeypatch.setenv("LANGSMITH_ENDPOINT", "http://127.0.0.1:9")  # Nothing listens there.
     get_env_var.cache_clear()  # type: ignore[attr-defined]
 
-    page.say("I live in Oslo.")
+    monkeypatch.setattr(scripted, "extract", spy(traced, scripted.extract))
 
-    assert traced == [False]
+    page.say("I live in Oslo.", fail="save")
+    page.post("extract", id=page.state()["turns"][-1]["id"])
+
+    assert traced == [False, False, False]  # The reply, the failed saving, and the saving again.
     get_env_var.cache_clear()  # type: ignore[attr-defined]
 
 

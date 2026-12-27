@@ -171,7 +171,7 @@ class Search:
 
 
 def may_not_list(error: Exception) -> bool:
-    """MongoDB says 13, and Atlas 8000, which it also says of other things."""
+    """MongoDB says 13. Atlas may say 8000, as it does for other things: nobody has seen it here."""
     return getattr(error, "code", None) in (13, 8000) and "listSearchIndexes" in str(error)
 
 

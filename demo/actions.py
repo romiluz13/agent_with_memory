@@ -27,9 +27,9 @@ class Demo:
     def __init__(
         self,
         memory: Memory,
+        stopped: Collection[dict[str, object]],  # Which turns the model ended short, and why.
         delay: float = 0.6,
         talker: Talker = SCRIPTED,
-        stopped: Collection[dict[str, object]] | None = None,  # Needed if the talker has `stops`.
         tools: Sequence[BaseTool] = (),  # The agent's own. The demo has none.
     ) -> None:
         self.memory, self.delay = memory, delay
@@ -60,14 +60,13 @@ class Demo:
         remembering = [Remembering(self.memory, extractor)]
         saver = self.memory.saver()
         agent = create_agent(model, self.tools, middleware=remembering, checkpointer=saver)
-        # No traces, so that nothing typed here leaves this computer.
+        # No traces, which would take what is typed to one more place.
         with self._working_on(message_id), self._turn, tracing_context(enabled=False):
             config = self.memory.config(USER, conversation)
-            if self.stopped is not None:
-                self.stopped.delete_one({"_id": message_id})  # A retry may end otherwise.
+            self.stopped.delete_one({"_id": message_id})  # A retry may end otherwise.
             for step in agent.stream({"messages": [HumanMessage(text, id=message_id)]}, config):
                 for name, update in step.items():
-                    if name == "model" and self.stopped is not None:
+                    if name == "model":
                         why = update["messages"][-1].response_metadata.get("stop_reason")
                         if why in self.talker.stops:
                             self.stopped.insert_one({"_id": message_id, "why": why})
@@ -86,8 +85,7 @@ class Demo:
         ids = [*self.memory.conversations(USER), None]  # Corrections are in none.
         events = sorted((e for n in ids for e in self.memory.events(USER, n)), key=lambda e: e.time)
         said = {event.id: event for event in events}
-        marks = [] if self.stopped is None else list(self.stopped.find())
-        stops = {mark["_id"]: self.talker.stops.get(str(mark["why"])) for mark in marks}
+        stops = {m["_id"]: self.talker.stops.get(str(m["why"])) for m in self.stopped.find()}
 
         def fact_shown(fact: Fact) -> dict[str, Any]:
             source = said[fact.source]
@@ -104,6 +102,7 @@ class Demo:
             reply = said.get(event.answered_by or "")
             running = event.id in working
             sent = self.memory.recalled(USER, event.id)
+            stop = stops.get(event.id)
             return {
                 "id": event.id,
                 "conversation": event.conversation,
@@ -111,7 +110,7 @@ class Demo:
                 "reply": reply.text if reply else None,
                 "working": running,
                 "failed": not event.answered_by and not running,
-                "stopped": stops.get(event.id),  # Why, if the model ended the reply short.
+                "stopped": stop[bool(reply)] if stop else None,
                 # The package's mark is also set while the facts are being extracted.
                 "not_saved": bool(event.answered_by) and event.extraction_failed and not running,
                 "sent": [{"id": one.seen.id, "text": one.fact and one.fact.text} for one in sent],
@@ -139,8 +138,7 @@ class Demo:
     def start_over(self) -> None:
         self.memory.forget_user(USER)
         self._previews.clear()  # They hold the words.
-        if self.stopped is not None:
-            self.stopped.delete_many({})
+        self.stopped.delete_many({})
 
     def preview(self, fact: str) -> dict[str, Any]:
         """What a forget would delete. It is kept, because `forget` takes what the user saw."""

@@ -2,13 +2,14 @@
 
 import json
 from collections.abc import Callable
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from actions import Demo
 from pymongo.errors import PyMongoError
-from scripted import AskedFailure
+from scripted import AskedFailure, Talker
 
 from agent_with_memory import ForgottenError
 
@@ -69,7 +70,9 @@ class Handler(BaseHTTPRequestHandler):
             if action == "turn":
                 self.turn(**body)
             elif action in ACTIONS:
-                self.act(lambda: getattr(self.server.demo, action)(**body))
+                # `extract` asks the model, which can take long, and guards its message itself.
+                call = getattr(self.server.demo, action)
+                self.act(lambda: call(**body), locked=action != "extract")
             else:
                 self.answer(404, NOTHING)
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -78,12 +81,11 @@ class Handler(BaseHTTPRequestHandler):
     def turn(self, conversation: str, id: str, text: str, fail: str = "") -> None:
         # Read to its end whoever is listening: a turn does not end with its page.
         self.send(200, "application/x-ndjson")
-        talker = self.server.demo.talker
         try:
             for step in self.server.demo.turn(conversation, id, text.strip(), fail):
                 self.line({"step": step})
-        except EXPECTED + talker.errors as error:
-            self.line({"error": talker.said(error) or _said(error)})
+        except EXPECTED + self.server.demo.talker.errors as error:
+            self.line({"error": _said(error, self.server.demo.talker)})
 
     def line(self, data: object) -> None:
         try:
@@ -92,15 +94,14 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # The page was closed or reloaded.
 
-    def act(self, action: Callable[[], object]) -> None:
-        talker = self.server.demo.talker
+    def act(self, action: Callable[[], object], locked: bool = True) -> None:
         try:
-            with self.server.demo.lock:
+            with self.server.demo.lock if locked else nullcontext():
                 result = action()
             self.answer(200, result)
-        except EXPECTED + talker.errors as error:
+        except EXPECTED + self.server.demo.talker.errors as error:
             status = 503 if isinstance(error, PyMongoError) else 400
-            self.answer(status, {"error": talker.said(error) or _said(error)})
+            self.answer(status, {"error": _said(error, self.server.demo.talker)})
 
     def answer(self, status: int, data: object) -> None:
         self.send(status, "application/json")
@@ -114,13 +115,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def _said(error: BaseException) -> str:
+def _said(error: BaseException, talker: Talker) -> str:
+    if sentence := talker.said(error):
+        return sentence
     if isinstance(error, AskedFailure):
         return "You asked for this failure. The message is kept."
     if isinstance(error, PyMongoError):
         # Docker gives a restarted container a new port, which only a new start finds.
-        ask = "Is its container running? If it is, stop the demo and start it again."
-        return f"MongoDB did not answer. {ask}"
+        return "MongoDB did not answer. Is it running? If it is, stop the demo and start it again."
     if str(error).startswith("User "):  # The package names the user and the id, for a developer.
         return "That fact has changed meanwhile. Look again."
     return str(error)
