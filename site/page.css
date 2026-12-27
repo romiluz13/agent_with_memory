@@ -46,7 +46,8 @@ fieldset input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 
 fieldset span { display: block; height: 100%; padding: 8px 12px; line-height: 1.25; }
 fieldset b { display: block; font-weight: 750; }
 fieldset :checked + span { background: var(--ink); color: var(--white); }
-fieldset :focus-visible + span { outline: 3px solid var(--ink); outline-offset: 4px; }
+/* Not :focus-visible, which WebKit drops when an arrow key moves the choice. */
+fieldset :focus + span { outline: 3px solid var(--ink); outline-offset: 4px; }
 .count { grid-area: count; margin-top: 16px; }
 .count p + p { margin-top: 6px; }
 /* The zero is as big as the number it answers, and the limits are read with its sentence. */

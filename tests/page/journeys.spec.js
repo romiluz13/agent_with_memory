@@ -160,7 +160,9 @@ test.describe('without script', () => {
 
     await expect.poll(() => readable(page), { timeout: 3000 }).toBe(4);
     await expect(page.getByRole('slider')).toBeHidden();
-    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished)));
+    // Asked again and again, because Firefox settles no promise in a page without script.
+    const moving = () => document.getAnimations().filter((a) => a.playState === 'running').length;
+    await expect.poll(() => page.evaluate(moving)).toBe(0);
     const slab = await page.locator('.removed .tray').boundingBox();
     const choice = await page.getByRole('group').boundingBox();
     expect(choice.y - (slab.y + slab.height)).toBeGreaterThanOrEqual(8);
