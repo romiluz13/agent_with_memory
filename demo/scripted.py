@@ -1,10 +1,15 @@
-"""The one place that makes the demo's model and extractor. Both are rules that you can read."""
+"""The demo's model and extractor, which are rules that you can read, and what `Talker` they are.
+
+`models.py` makes the other `Talker`, with Claude.
+"""
 
 import html
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
+from types import MappingProxyType
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
@@ -71,3 +76,28 @@ class ScriptedModel(BaseChatModel):
 
 def scripted(fail: str, delay: float) -> tuple[BaseChatModel, Extractor]:
     return ScriptedModel(delay=delay, fail=fail == "reply"), partial(extract, fail=fail == "save")
+
+
+@dataclass(frozen=True)
+class Talker:
+    """Who replies and who says what a fact is, and what the page says about them."""
+
+    models: Callable[[str, float], tuple[BaseChatModel, Extractor]]
+    notice: str
+    out_of_reach: str  # What forgetting cannot reach, beyond the database.
+    rule: str = ""
+    suggestions: Sequence[str] = ()
+    wrong: str | None = None  # The sentence that is saved wrongly on purpose.
+    errors: tuple[type[Exception], ...] = ()  # Of the model, to be said on the page.
+    said: Callable[[BaseException], str | None] = lambda error: None
+    stops: Mapping[str, str] = MappingProxyType({})  # Why a reply ended short, and what to say.
+
+
+SCRIPTED = Talker(
+    scripted,
+    NOTICE,
+    "With a real model it also could not reach your traces and the model provider.",
+    RULE,
+    SUGGESTIONS,
+    WRONG,
+)

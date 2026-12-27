@@ -4,15 +4,17 @@ For real users, change three things. All users share one lock and one turn at a 
 kept in this process, so another server does not know it. `state` needs `web.py` to hold the lock.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Lock, RLock
 from typing import Any
 
 from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
+from langchain_core.tools import BaseTool
 from langsmith import tracing_context
-from scripted import NOTICE, RULE, SUGGESTIONS, WRONG, scripted
+from pymongo.collection import Collection
+from scripted import SCRIPTED, Talker
 
 from agent_with_memory import Event, Fact, Memory, Preview, PreviewChangedError
 from agent_with_memory import UserMemoryMiddleware as Remembering
@@ -22,8 +24,16 @@ USER = "you"  # Yours is the user that your application has authenticated.
 
 
 class Demo:
-    def __init__(self, memory: Memory, delay: float = 0.6) -> None:
+    def __init__(
+        self,
+        memory: Memory,
+        delay: float = 0.6,
+        talker: Talker = SCRIPTED,
+        stopped: Collection[dict[str, object]] | None = None,  # Needed if the talker has `stops`.
+        tools: Sequence[BaseTool] = (),  # The agent's own. The demo has none.
+    ) -> None:
         self.memory, self.delay = memory, delay
+        self.talker, self.stopped, self.tools = talker, stopped, tools
         # Held by each action of the page but a turn, so that no read sees half of another.
         self.lock = RLock()
         self._turn = Lock()  # One turn at a time: two at once know nothing of each other's facts.
@@ -46,17 +56,25 @@ class Demo:
         """Have one turn, and name each step as it ends. Read it to the end, listener or not."""
         if not (text and message_id and conversation):
             raise ValueError("A message needs words.")
-        model, extractor = scripted(fail, self.delay)
+        model, extractor = self.talker.models(fail, self.delay)
         remembering = [Remembering(self.memory, extractor)]
-        agent = create_agent(model, middleware=remembering, checkpointer=self.memory.saver())
+        saver = self.memory.saver()
+        agent = create_agent(model, self.tools, middleware=remembering, checkpointer=saver)
         # No traces, so that nothing typed here leaves this computer.
         with self._working_on(message_id), self._turn, tracing_context(enabled=False):
             config = self.memory.config(USER, conversation)
+            if self.stopped is not None:
+                self.stopped.delete_one({"_id": message_id})  # A retry may end otherwise.
             for step in agent.stream({"messages": [HumanMessage(text, id=message_id)]}, config):
-                yield from step
+                for name, update in step.items():
+                    if name == "model" and self.stopped is not None:
+                        why = update["messages"][-1].response_metadata.get("stop_reason")
+                        if why in self.talker.stops:
+                            self.stopped.insert_one({"_id": message_id, "why": why})
+                    yield name
 
     def extract(self, id: str) -> None:
-        _, extractor = scripted("", 0)
+        _, extractor = self.talker.models("", 0)
         with self._working_on(id), tracing_context(enabled=False):
             Remembering(self.memory, extractor).extract(USER, id)
 
@@ -68,6 +86,8 @@ class Demo:
         ids = [*self.memory.conversations(USER), None]  # Corrections are in none.
         events = sorted((e for n in ids for e in self.memory.events(USER, n)), key=lambda e: e.time)
         said = {event.id: event for event in events}
+        marks = [] if self.stopped is None else list(self.stopped.find())
+        stops = {mark["_id"]: self.talker.stops.get(str(mark["why"])) for mark in marks}
 
         def fact_shown(fact: Fact) -> dict[str, Any]:
             source = said[fact.source]
@@ -77,7 +97,7 @@ class Demo:
                 "source": source.id,
                 "said": source.text,
                 "conversation": source.conversation,  # None for a correction.
-                "wrong": source.text == WRONG and source.conversation is not None,
+                "wrong": source.text == self.talker.wrong and source.conversation is not None,
             }
 
         def turn_shown(event: Event) -> dict[str, Any]:
@@ -91,6 +111,7 @@ class Demo:
                 "reply": reply.text if reply else None,
                 "working": running,
                 "failed": not event.answered_by and not running,
+                "stopped": stops.get(event.id),  # Why, if the model ended the reply short.
                 # The package's mark is also set while the facts are being extracted.
                 "not_saved": bool(event.answered_by) and event.extraction_failed and not running,
                 "sent": [{"id": one.seen.id, "text": one.fact and one.fact.text} for one in sent],
@@ -103,9 +124,10 @@ class Demo:
                 | {"before": [fact_shown(o) for o in histories[fact.id] if not o.current]}
                 for fact in current
             ],
-            "notice": NOTICE,
-            "rule": RULE,
-            "suggestions": SUGGESTIONS,
+            "notice": self.talker.notice,
+            "rule": self.talker.rule,
+            "suggestions": self.talker.suggestions,
+            "out_of_reach": self.talker.out_of_reach,
         }
 
     def correct(self, fact: str, text: str) -> None:
@@ -117,6 +139,8 @@ class Demo:
     def start_over(self) -> None:
         self.memory.forget_user(USER)
         self._previews.clear()  # They hold the words.
+        if self.stopped is not None:
+            self.stopped.delete_many({})
 
     def preview(self, fact: str) -> dict[str, Any]:
         """What a forget would delete. It is kept, because `forget` takes what the user saw."""

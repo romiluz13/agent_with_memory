@@ -167,6 +167,7 @@ function draw() {
   const facts = new Set(state.facts.map((fact) => fact.id));
   $('#notice').textContent = state.notice;
   $('#rule').textContent = state.rule;
+  $('#more').hidden = $('#failures').hidden = !state.suggestions.length;
   $('#how-many').textContent = state.facts.length;
   // An open preview shows the fact's words, so it goes when another tab takes the fact away.
   if (forgetting && !forgetting.done && !forgetting.sent && !known(forgetting.fact)) {
@@ -206,8 +207,8 @@ function nextStep() {
   const [, first, question] = state.suggestions;
   const busy = [...unsent.values()].some((message) => !message.lost) || here.some((turn) => turn.working);
   if (forgetting || busy || state.facts.some((fact) => drafts.has(fact.id))) return {};
-  if (!state.facts.length) return forgot ? {} : { at: 'say', sentence: first, text: 'Start here. Tell it about yourself:' };
-  if (!here.length) return { at: 'say', sentence: question, text: 'Ask. It knows only what memory sends it:' };
+  if (!state.facts.length) return forgot || !first ? {} : { at: 'say', sentence: first, text: 'Start here. Tell it about yourself:' };
+  if (!here.length) return question ? { at: 'say', sentence: question, text: 'Ask. It knows only what memory sends it:' } : {};
   const wrong = state.facts.find((fact) => fact.wrong && sentHere.includes(fact.id));
   if (wrong) return { at: 'correct', fact: wrong.id, text: 'This is wrong. Say what is right.' };
   const corrected = state.facts.find((fact) => !fact.conversation);
@@ -259,10 +260,11 @@ function drawTurn(turn, where) {
     el('p', { class: 'you' }, turn.text),
     turn.working && !turn.reply && el('p', { class: 'wait' }, 'Waiting for the reply…'),
     turn.failed && el('div', { class: 'wrong-turn' },
-      el('p', {}, asked ? `${asked}No reply came. Your message is kept.` : problem || 'No reply came. Your message is kept.'),
+      el('p', {}, asked ? `${asked}No reply came. Your message is kept.` : turn.stopped || problem || 'No reply came. Your message is kept.'),
       button('Try again', retry, { 'data-key': `retry-${turn.id}` })),
     turn.reply && el('div', { class: 'reply' },
       el('p', {}, turn.reply),
+      turn.stopped && el('p', { class: 'receipt' }, 'Claude stopped here.'),
       receipt(turn, where)),
     !turn.reply && !turn.failed && !turn.working && el('p', { class: 'receipt' }, 'The reply to this was deleted.'),
     problem && !turn.failed && el('p', { class: 'wrong-turn' }, problem),
@@ -414,7 +416,8 @@ function close() {
 const total = (count) => Object.values(count).reduce((sum, n) => sum + n, 0);
 const STORES = [['memory', 'white', 'in memory'], ['checkpoints', 'pink', 'in checkpoints'], ['checkpoint_writes', 'gold', 'in checkpoint writes']];
 const many = (n, one, more = `${one}s`) => `${n} ${n === 1 ? one : more}`;
-const unreached = () => el('p', { class: 'unreached' }, 'Forgetting does not reach the database’s log or its backups, the files of a search index until MongoDB cleans them, or your screen. With a real model it also could not reach your traces and the model provider.');
+const unreached = () => el('p', { class: 'unreached' },
+  'Forgetting does not reach the database’s log or its backups, the files of a search index until MongoDB cleans them, or your screen. ' + state.out_of_reach);
 
 // One paper slip for each document. A place whose document no longer holds the words is an outline.
 function counted(count, was = count) {

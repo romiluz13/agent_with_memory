@@ -26,6 +26,20 @@ docker compose -p agent-with-memory-demo down -v
 docker image rm mongodb/mongodb-atlas-local:9.0.9
 ```
 
+### With Claude
+
+The same page can chat with Claude, and have Claude say what a fact is. Set `ANTHROPIC_API_KEY`, which costs you money, and run:
+
+```bash
+uv run --no-dev --group claude demo --claude
+```
+
+What you type there, and the facts, go to Anthropic. The demo takes no other address, proxy or tracing for them from your environment, and keeps this data apart from what you typed to the script. A reply that Claude cut off or refused halfway is kept and marked "Claude stopped here".
+
+With `--atlas`, also without `--claude`, the demo stores in your own Atlas, at `MONGODB_URI`, and needs no Docker. MongoDB then has Voyage AI make vectors of the facts and of what you ask, so search is by meaning too.
+
+**No request has been sent to Claude or Voyage AI yet. The requests are checked against Anthropic's published rules, at a stand-in server.** What the stand-in cannot show is whether Claude accepts them, how well it follows the extractor's instructions, what it costs and how long it takes. `--atlas` has not been run against an Atlas.
+
 ## Use it in your agent
 
 Install it, with the integration of your model:

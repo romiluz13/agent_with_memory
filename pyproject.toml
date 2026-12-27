@@ -44,9 +44,10 @@ markers = [
 ]
 
 [dependency-groups]
+claude = ["langchain-anthropic>=1.9.3"]  # For `demo --claude`.
 dev = [
+    { include-group = "claude" },
     "deepagents>=0.7.56",
-    "langchain-anthropic>=1.9.3",
     "mypy>=2.5.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",

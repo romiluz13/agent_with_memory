@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 import pytest
+from claude_stand_in import Payload, Prefixes, thinking
 from conftest import (
     LOOK_UP,
     Chat,
@@ -54,10 +55,6 @@ from test_two_messages_at_once import in_another_process
 
 from agent_with_memory import Memory, NewFact, UserMemoryMiddleware
 
-THINKING = ("thinking", "redacted_thinking")
-
-type Payload = dict[str, Any]
-
 
 class Claude(AgentMiddleware[Any, Any, Any]):
     """Stands last, and keeps what `langchain-anthropic` would send for each request."""
@@ -65,8 +62,7 @@ class Claude(AgentMiddleware[Any, Any, Any]):
     def __init__(self) -> None:
         super().__init__()
         self.sent: list[Payload] = []
-        self.signatures: dict[str, int] = {}  # Which request each thinking block answered.
-        self.rows: dict[str, set[str]] = {}  # The blocks that came with each, none between them.
+        self.prefixes = Prefixes()
 
     def wrap_model_call(
         self, request: ModelRequest[Any], handler: Callable[[ModelRequest[Any]], ModelResponse[Any]]
@@ -93,14 +89,7 @@ class Claude(AgentMiddleware[Any, Any, Any]):
 
     def _note(self, response: ModelResponse[Any]) -> ModelResponse[Any]:
         for message in response.result:
-            row: set[str] = set()
-            for block in message.content_blocks:
-                if signature := _signature(block):
-                    self.signatures[signature] = len(self.sent) - 1
-                    self.rows[signature] = row
-                    row.add(signature)
-                else:
-                    row = set()
+            self.prefixes.produced(self.sent[-1], [dict(b) for b in message.content_blocks])
         return response
 
     def check(self) -> int:
@@ -108,46 +97,11 @@ class Claude(AgentMiddleware[Any, Any, Any]):
 
         Returns how many there were, because a request without thinking proves nothing.
         """
-        checked = 0
-        for payload in self.sent:
-            messages = payload["messages"]
-            for place, message in enumerate(messages):
-                for index, block in enumerate(_blocks(message)):
-                    if block["type"] not in THINKING:
-                        continue
-                    produced = self.sent[self.signatures[_signature(block)]]
-                    assert payload.get("system") == produced.get("system")
-                    assert payload.get("tools") == produced.get("tools")
-                    assert messages[:place] == produced["messages"], "changed before thinking"
-                    assert all(b["type"] in THINKING for b in _blocks(message)[:index])
-                    assert self.rows[_signature(block)] <= {*thinking(payload)}, (
-                        "one of a row is gone"
-                    )
-                    checked += 1
-        return checked
+        return sum(self.prefixes.check(payload) for payload in self.sent)
 
 
 def _blocks(message: Payload) -> list[Payload]:
     return message["content"] if isinstance(message["content"], list) else []
-
-
-def _signature(block: Any) -> str:
-    """What tells one thinking block from another, under each of its names."""
-    if block.get("type") == "non_standard":
-        block = block["value"]
-    return str(
-        block.get("signature") or block.get("extras", {}).get("signature") or block.get("data", "")
-    )
-
-
-def thinking(payload: Payload) -> list[str]:
-    """The signatures of the thinking blocks in a request, in their order."""
-    return [
-        _signature(block)
-        for message in payload["messages"]
-        for block in _blocks(message)
-        if block["type"] in THINKING
-    ]
 
 
 def thinks(text: str, signature: str, *, tool: str = "") -> AIMessage:

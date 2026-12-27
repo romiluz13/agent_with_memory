@@ -13,6 +13,7 @@ uv run ruff check && uv run ruff format --check
 uv run mypy
 uv run pytest                    # needs MongoDB, no API key
 uv run --no-dev demo             # the demo page. It starts a MongoDB of its own
+uv run demo --claude             # the same with Claude and your key. `--atlas`: your own Atlas
 uv run docs/demo/record.py       # makes the README's recording again, from the running demo
 tests/install.sh                 # installs a tag of a clone into an empty environment, needs MongoDB
 
@@ -58,12 +59,15 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 
 ## The demo
 
-`demo/` is one page on the real package with a scripted model and extractor, which `uv run --no-dev demo` starts. It is not in the package, and imports only what `__init__` exports, and the count of `raw_look.py`. Keep it small enough to read: at most 430 lines of Python, one HTML, one CSS and one JS file, no build step, nothing from another host.
+`demo/` is one page on the real package with a scripted model and extractor, which `uv run --no-dev demo` starts, or with Claude, with `--claude`. It is not in the package, and imports only what `__init__` exports, and the count of `raw_look.py`. Keep it small enough to read: at most 430 lines of Python without `models.py` and what only `--claude` needs, one HTML, one CSS and one JS file, no build step, nothing from another host.
 
-- `scripted.py` is the one place that makes the model and the extractor. The model answers from the request that it was sent, so a reply holds a fact only if memory sent it. `actions.py` is what the page can do, `web.py` the HTTP server, `__main__.py` the command.
+- A `Talker` is who replies and extracts, and what the page says of them: `scripted.py` has the scripted one, `models.py` makes the one of Claude. The scripted model answers from the request that it was sent, so a reply holds a fact only if memory sent it. `actions.py` is what the page can do, `web.py` the HTTP server, `__main__.py` the command.
 - The page keeps no memory of its own: it makes a message's id before it sends it, and reads the whole state again after each action. A turn is read to its end also if its page is gone.
 - The server is on 127.0.0.1, refuses a foreign `Host`, and a POST that lacks its own `Origin` or is not JSON. Text is shown as text.
-- It reads no key and no `MONGODB_URI`, and turns tracing off.
+- Without its flags it reads no key and no `MONGODB_URI`. It turns tracing off.
+- `models.py` holds all that is sent to Anthropic, each number with the page it comes from. It gives the client the address, and no proxy or telemetry from the environment. What Anthropic says of an error is shown on the page and never logged.
+- What was typed to the script is never sent to Claude: each has its own database.
+- Why Claude ended a reply short is kept by the demo, by the message's id, in the collection `stopped`.
 - `tests/test_demo.py` tests it over HTTP. The journeys in a browser are not part of `uv run pytest`.
 
 ## Rules the tests hold
@@ -146,11 +150,13 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 
 GitHub runs lint, types and all tests on Python 3.12 and 3.15 for each push to `main` or `v2` and each pull request (`.github/workflows/tests.yml`). Once a week `newest.yml` runs the types and the tests on Python 3.15 with the newest versions of all dependencies, and on MongoDB 8.0 without the tests marked `both_rankings` or `made_by_mongodb`. GitHub starts a schedule from the default branch only, so it starts with the release.
 
-`tests/extraction_cases.json` holds messages for a run of the extractor's instructions on a real model, with what may be saved from each and what must not. It is judged so: a missing `save`, anything of `not` and a wrong `replaces` are errors; a further fact is counted and shown, not an error. Nothing has run them yet.
+`tests/extraction_cases.json` holds messages for a run of the extractor's instructions on a real model, with what may be saved from each and what must not. It is judged so: a missing `save`, anything of `not` and a wrong `replaces` are errors; a further fact is counted and shown, not an error. `tests/test_live_claude.py` counts what a machine can and prints the rest. No model has run them yet.
 
 There is one main seam: a real `create_agent` with the middleware, on a real MongoDB, with a scripted model that keeps the requests it was sent (`tests/conftest.py`). `ModelExtractor` has a seam of its own, called directly with a `ChatAnthropic` whose call to Anthropic is scripted (`tests/test_model_extractor.py`). Test what the model was sent, what `Memory` returns and what the raw database holds. When a test claims text is absent, first show that the same scan finds text that is there.
 
-Claude's rules about thinking are checked on what `langchain-anthropic` would send (`Claude` in `tests/test_claude_requests.py`). `tests/test_live_claude.py` asks Claude itself. It costs a little, so it is skipped unless both `ANTHROPIC_API_KEY` and `AGENT_WITH_MEMORY_LIVE=1` are set.
+Claude's rules about thinking are checked on what `langchain-anthropic` would send (`Claude` in `tests/test_claude_requests.py`). `tests/test_live_claude.py` asks Claude itself. It costs a little, so it is skipped unless both `ANTHROPIC_API_KEY` and `AGENT_WITH_MEMORY_LIVE=1` are set. `tests/test_live_voyage.py` has MongoDB ask Voyage AI, and runs only with its own address variables.
+
+`tests/claude_stand_in.py` is a server on this computer that answers as Anthropic's API and refuses what its published rules refuse, thinking out of place included. `demo --claude` runs against it, and so does each live test, so no test needs a key. It shows that the rules are kept, never that Claude accepts a request.
 
 `tests/proxy.py` stands between a client and MongoDB, and hangs or cuts the connection for the command that a test names.
 

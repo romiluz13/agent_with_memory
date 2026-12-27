@@ -23,7 +23,7 @@ HEADERS = {
 }
 # What the page may call of `Demo`, with the body of its request as the arguments.
 ACTIONS = ("extract", "correct", "restore", "preview", "forget", "start_over")
-EXPECTED = (ValueError, ForgottenError, TimeoutError, PyMongoError)
+EXPECTED = (AskedFailure, ValueError, ForgottenError, TimeoutError, PyMongoError)
 REFUSED = {"error": "Other websites cannot ask this demo. Other programs of this computer can."}
 NOTHING = {"error": "There is nothing here."}
 
@@ -78,11 +78,12 @@ class Handler(BaseHTTPRequestHandler):
     def turn(self, conversation: str, id: str, text: str, fail: str = "") -> None:
         # Read to its end whoever is listening: a turn does not end with its page.
         self.send(200, "application/x-ndjson")
+        talker = self.server.demo.talker
         try:
             for step in self.server.demo.turn(conversation, id, text.strip(), fail):
                 self.line({"step": step})
-        except (AskedFailure, *EXPECTED) as error:
-            self.line({"error": _said(error)})
+        except EXPECTED + talker.errors as error:
+            self.line({"error": talker.said(error) or _said(error)})
 
     def line(self, data: object) -> None:
         try:
@@ -92,12 +93,14 @@ class Handler(BaseHTTPRequestHandler):
             pass  # The page was closed or reloaded.
 
     def act(self, action: Callable[[], object]) -> None:
+        talker = self.server.demo.talker
         try:
             with self.server.demo.lock:
                 result = action()
             self.answer(200, result)
-        except (AskedFailure, *EXPECTED) as error:
-            self.answer(503 if isinstance(error, PyMongoError) else 400, {"error": _said(error)})
+        except EXPECTED + talker.errors as error:
+            status = 503 if isinstance(error, PyMongoError) else 400
+            self.answer(status, {"error": talker.said(error) or _said(error)})
 
     def answer(self, status: int, data: object) -> None:
         self.send(status, "application/json")

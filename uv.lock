@@ -20,6 +20,9 @@ dependencies = [
 ]
 
 [package.dev-dependencies]
+claude = [
+    { name = "langchain-anthropic" },
+]
 dev = [
     { name = "deepagents" },
     { name = "langchain-anthropic" },
@@ -38,6 +41,7 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
+claude = [{ name = "langchain-anthropic", specifier = ">=1.9.3" }]
 dev = [
     { name = "deepagents", specifier = ">=0.7.56" },
     { name = "langchain-anthropic", specifier = ">=1.9.3" },
