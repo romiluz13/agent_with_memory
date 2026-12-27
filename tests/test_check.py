@@ -798,11 +798,12 @@ def the_index_lags(memory: Memory, patch: pytest.MonkeyPatch) -> None:
     patch.setattr("agent_with_memory.check.SEARCH_WAIT", 1)
 
 
-def the_connection_drops_once_after_a_forget(memory: Memory, patch: pytest.MonkeyPatch) -> None:
+def the_connection_drops_twice_after_a_forget(memory: Memory, patch: pytest.MonkeyPatch) -> None:
     clear, dropped = ThreadKeys.clear, list[str]()
 
     def once(keys: ThreadKeys, user: str) -> None:
-        if only_for_the_checks_users(user) and not keys.is_leaving(user) and not dropped:
+        # Twice, because `forget` tries to delete the old threads once more by itself.
+        if only_for_the_checks_users(user) and not keys.is_leaving(user) and len(dropped) < 2:
             dropped.append(user)
             lost()
         clear(keys, user)
@@ -853,7 +854,7 @@ def the_scan_cannot_read_the_checkpoints(memory: Memory, patch: pytest.MonkeyPat
         ("search", the_index_lags, "memory_text did not find the fact within 0.5 seconds"),
         ("search", the_index_lags, "look at the index's definition, then delete it"),
         ("forgotten", the_scan_cannot_read_the_checkpoints, "proves nothing"),
-        ("forgotten", the_connection_drops_once_after_a_forget, "only at a second try"),
+        ("forgotten", the_connection_drops_twice_after_a_forget, "only at a second try"),
         ("forgotten", checkpoints_cannot_be_reached, "no answer in time"),
     ],
 )

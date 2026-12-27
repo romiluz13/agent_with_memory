@@ -9,6 +9,7 @@ from conftest import (
     Chat,
     Document,
     Nudge,
+    ScriptedModel,
     approve,
     ask_first,
     down,
@@ -16,6 +17,7 @@ from conftest import (
     turn_of,
     weather,
 )
+from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
@@ -913,3 +915,27 @@ def test_a_failed_message_cannot_be_sent_again_with_another_text(chat: Chat) -> 
 
     assert said(chat) == ["I live in Paris."]
     assert current(chat) == []
+
+
+class Fails(AgentMiddleware[Any, Any, Any]):
+    """Listed before memory, so it runs after the reply is stored, as a last step that fails."""
+
+    def after_agent(self, state: Any, runtime: Any) -> None:
+        raise ConnectionError("MongoDB changed its primary")
+
+
+def test_a_message_that_has_its_reply_although_the_turn_failed_is_said_to_have_one(
+    chat: Chat,
+) -> None:
+    memory = UserMemoryMiddleware(chat.memory, scripted_extractor)
+    model = ScriptedModel(messages=iter(["ok"]))
+    chat.agent = create_agent(model, middleware=[Fails(), memory], checkpointer=chat.saver)
+    hello = HumanMessage("Hello", id="hello")
+    with pytest.raises(ConnectionError):
+        chat.say(hello)
+    [asked, _] = chat.memory.events("alice", "first")
+    assert asked.answered_by, "the reply is stored although the turn raised"
+    chat.use()
+
+    with pytest.raises(ValueError, match=r"have its reply.*answered_by.*memory\.events"):
+        chat.say(hello)

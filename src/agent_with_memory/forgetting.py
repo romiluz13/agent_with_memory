@@ -3,17 +3,18 @@
 import logging
 from collections.abc import Collection as Ids
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from pymongo import ASCENDING
+from pymongo import ASCENDING, timeout
 from pymongo.collection import Collection
 from pymongo.errors import PyMongoError
 
 from agent_with_memory.documents import Document, Event, Fact, to_event, to_fact
 from agent_with_memory.queries import closed_by
 from agent_with_memory.thread_keys import ThreadKeys
-from agent_with_memory.time_limits import longest_forget, patience
+from agent_with_memory.time_limits import LONGEST_FORGET, longest_forget, patience
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +155,7 @@ class Forgetting:
         with longest_forget():
             forgotten = self._keys.transaction(lambda: self._forget(user, preview, keep))
         try:
-            self._keys.clear(user)
+            self._clear(user)
         except (PyMongoError, TimeoutError):
             # It is forgotten, and the caller has to know. No one reads the old threads any more.
             logger.warning("Old threads are still stored. The user's next turn deletes them.")
@@ -204,6 +205,13 @@ class Forgetting:
             self._keys.change(user, leaving=True)
         # Again if a newer call has marked them once more, so that nothing is left at the end.
         while self._keys.is_leaving(user):
+            self._clear(user)
+
+    def _clear(self, user: str) -> None:
+        """`ThreadKeys.clear`, and once more if it fails: PyMongo sends no `delete_many` again."""
+        with suppress(PyMongoError, TimeoutError):
+            return self._keys.clear(user)
+        with timeout(LONGEST_FORGET):  # So that a MongoDB that is gone does not hold it twice.
             self._keys.clear(user)
 
     def _find(self, where: Document) -> list[Document]:

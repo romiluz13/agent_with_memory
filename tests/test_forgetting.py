@@ -28,6 +28,7 @@ from conftest import (
 from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import START, MessagesState, StateGraph
+from proxy import Proxy
 from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.monitoring import CommandListener
@@ -1146,3 +1147,41 @@ def test_two_forgets_and_two_finishers_at_once_do_not_get_in_each_others_way(
         chat.say("Hello")
         assert request(chat) == ["Hello"]
         chat.memory.forget_user("alice")
+
+
+class Limits(CommandListener):
+    """Keeps the time limit of each delete of checkpoints, None for none."""
+
+    def __init__(self) -> None:
+        self.of_deletes: list[int | None] = []
+
+    def started(self, event: Any) -> None:
+        if event.command.get("delete") == "checkpoints":
+            self.of_deletes.append(event.command.get("maxTimeMS"))
+
+    def succeeded(self, event: Any) -> None: ...
+
+    def failed(self, event: Any) -> None: ...
+
+
+@pytest.mark.parametrize("whole", [False, True], ids=["forget", "forget_user"])
+def test_old_threads_are_deleted_by_a_second_try_if_the_first_is_cut_off(
+    chat: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture, whole: bool
+) -> None:
+    chat.say("I live in Paris.")
+    preview = chat.memory.preview("alice", the_fact(chat.memory).id)
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
+    limits = Limits()
+
+    with Proxy() as proxy, MongoClient[Document](proxy.uri, event_listeners=[limits]) as client:
+        memory = Memory(client[db.name]["memory"])
+        # The delete of checkpoints, as BSON writes it.
+        proxy.fail(b"delete\x00\x0c\x00\x00\x00checkpoints\x00", cut=True, once=True)
+        memory.forget_user("alice") if whole else memory.forget("alice", preview, keep=())
+
+    assert proxy.failed == 1
+    assert places_holding("Paris", db) == set()
+    assert caplog.records == []
+    first, second = limits.of_deletes
+    assert first is None
+    assert second and second <= 50_000, "a lost MongoDB would hold the caller twice"

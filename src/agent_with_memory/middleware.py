@@ -50,9 +50,11 @@ from agent_with_memory.turn import Turn
 logger = logging.getLogger(__name__)
 
 NOTHING_NEW = (
-    "There is no new message. If one failed, send it again. But a message that was forgotten is "
-    "not stored again under its old id, one whose reply was forgotten is answered already, and a "
-    "turn that waited for approval cannot go on after something was forgotten. Send a new message."
+    "There is no new message. One that failed may have its reply all the same: look at its "
+    "`answered_by` in `memory.events`, and send it again if there is none. But a message that was "
+    "forgotten is not stored again under its old id, one whose reply was forgotten is answered "
+    "already, and a turn that waited for approval cannot go on after something was forgotten. "
+    "Send a new message."
 )
 
 
