@@ -140,3 +140,5 @@ Claude's rules about thinking are checked on what `langchain-anthropic` would se
 The search indexes are built once and kept between runs. Call `wait_for_search(db)` before a test expects search to find something. A test about a lagging index checks afterwards that the index was still behind, and tries again if it was not.
 
 `tests/test_readme.py` runs the README's Python code as written, so keep its blocks runnable from top to bottom.
+
+`INSTALL_FOR_AGENTS.md` is what a coding agent follows to add the package to a project. `tests/test_agent_guide.py` runs its Python blocks, tries its known mistakes and holds its length and install line. The sample project, its judge and what agent runs showed are on the branch `agent-runs`.
