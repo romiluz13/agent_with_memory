@@ -460,7 +460,16 @@ def test_a_field_that_a_later_version_adds_is_ignored(chat: Chat, db: Database[D
 
 
 # What the README says the export leaves out, apart from the markers and the user's own document.
-NOT_EXPORTED = {"kind", "user", "embedding", "began", "answers", "added", "current_since"}
+NOT_EXPORTED = {
+    "kind",
+    "user",
+    "embedding",
+    "began",
+    "answers",
+    "added",
+    "current_since",
+    "ever_sent",
+}
 
 
 def readme_export(chat: Chat) -> Callable[[str], dict[str, Any]]:

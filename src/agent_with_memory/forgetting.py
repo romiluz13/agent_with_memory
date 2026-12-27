@@ -221,9 +221,8 @@ def _heir(id: str, gone: dict[str, Fact]) -> str | None:
 
 
 def _was_sent(message: Document, facts: set[str]) -> bool:
-    """Whether one of these facts was sent with the message."""
-    sent = message["receipt"]["facts"] if "receipt" in message else []
-    return not facts.isdisjoint(seen["id"] for seen in sent)
+    """Whether one of these facts was sent with the message, in any try of it."""
+    return not facts.isdisjoint(message.get("ever_sent", ()))
 
 
 def _going(preview: Preview) -> list[Fact]:

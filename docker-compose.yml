@@ -1,6 +1,6 @@
 services:
   mongodb:
-    image: mongodb/mongodb-atlas-local:9.0.9
+    image: mongodb/mongodb-atlas-local:${MONGODB_VERSION:-9.0.9}
     hostname: mongodb
     ports:
       - "127.0.0.1:${MONGODB_PORT:-27017}:27017"

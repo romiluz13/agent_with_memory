@@ -4,11 +4,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import Document, ScriptedModel, scripted_extractor
+from conftest import MONGODB_URI, Document, ScriptedModel, scripted_extractor
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from langchain_core.messages import AIMessage, HumanMessage
+from pymongo import MongoClient
 from pymongo.database import Database
+from pymongo.monitoring import CommandListener
 from raw_scan import places_holding
 
 from agent_with_memory import Memory, UserMemoryMiddleware
@@ -115,8 +117,13 @@ def test_with_the_default_backend_the_copies_of_a_summary_go_with_a_forget(
     [history] = [str(file) for path, file in files.items() if "conversation_history" in path]
     assert "I live in Paris." in history, "Deep Agents copied the message that it took out"
     [fact] = memory.current_facts("alice")
-    stored = places_holding("Paris", db)
-    assert {"memory.text", "checkpoints.checkpoint"} <= stored, "the scan is blind"
+    everywhere = {
+        "memory.text",
+        "memory.statement",
+        "checkpoints.checkpoint",
+        "checkpoint_writes.value",
+    }
+    assert places_holding("Paris", db) >= everywhere, "the scan is blind"
 
     memory.forget("alice", memory.preview("alice", fact.id), keep=())
 
@@ -137,3 +144,40 @@ def test_a_fork_is_refused_because_its_task_is_not_the_users(
     stored = str([*db["memory"].find()])
     assert "Ask the helper." in stored, "the user's own message is kept"
     assert "I live in Oslo." not in stored and "I live in Rome." not in stored
+
+
+class OwnReads(CommandListener):
+    """Counts what only a beginning of a run asks for: Memory's own documents, and the newest."""
+
+    own = 0
+
+    def started(self, event: Any) -> None:
+        command = event.command
+        newest = command.get("find") == "checkpoints" and "checkpoint_id" not in command["filter"]
+        self.own += newest or command.get(event.command_name) == "memory"
+
+    def succeeded(self, event: Any) -> None: ...
+
+    def failed(self, event: Any) -> None: ...
+
+
+@pytest.mark.parametrize("api", ["invoke", "ainvoke"])
+async def test_the_ancestors_that_deep_agents_reads_begin_no_run(
+    db: Database[Document], tmp_path: Path, api: str
+) -> None:
+    """Deep Agents keeps messages as changes, so LangGraph reads checkpoint by checkpoint."""
+    reads = OwnReads()
+    client = MongoClient[Document](MONGODB_URI, event_listeners=[reads])
+    memory = Memory(client[db.name]["memory"])
+    agent, _ = deep_agent(memory, tmp_path, *["ok"] * 9)
+    config = memory.config("alice", "first")
+    per_turn = []
+    for turn in range(6):
+        before = reads.own
+        given: Any = {"messages": [HumanMessage(f"Message {turn}")]}
+        agent.invoke(given, config) if api == "invoke" else await agent.ainvoke(given, config)
+        per_turn.append(reads.own - before)
+
+    assert per_turn[1:] == per_turn[1:2] * 5
+    said = [message.text for message in agent.get_state(config).values["messages"]]
+    assert said == [text for turn in range(6) for text in (f"Message {turn}", "ok")]

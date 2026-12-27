@@ -228,7 +228,7 @@ def test_nothing_that_is_written_after_a_forget_is_stored(
     events = chat.memory.events("alice", conversation)
     assert [(event.answered_by is None, event.extraction_failed) for event in events] == {
         "the message": [],
-        "the reply": [(True, False)],
+        "the reply": [(True, True)],
         "the facts": [(False, True)],
     }[moment]
 
@@ -255,6 +255,7 @@ def test_a_forget_between_recall_and_its_receipt_stops_the_turn_before_the_model
     chat.say("I live in Paris.")
     chat.use(lambda message, **_: [NewFact(f"Owns book {n}") for n in range(20)])
     chat.say("Here are twenty books.")  # So that recall searches, which is when this happens.
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
 
     class Slow(Meanings):
         def embed_query(self, text: str) -> list[float]:
@@ -342,6 +343,7 @@ def test_who_comes_back_while_they_are_being_forgotten_loses_nothing_new(
 ) -> None:
     """Not even a message with the id of an old one, which the slow call is about to delete."""
     chat.say(HumanMessage("I live in Paris.", id="home"))
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
     comes_back = Before("delete", nth, lambda: chat.say(HumanMessage("I like Rome.", id="home")))
 
     slowed(db, comes_back).forget_user("alice")
@@ -375,6 +377,7 @@ def test_forgetting_a_user_also_finishes_a_newer_call_that_was_killed(
     chat: Chat, db: Database[Document]
 ) -> None:
     chat.say("I live in Paris.")
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
     newer = Before("delete", 1, lambda: dies(db, lambda m: m.forget_user("alice"), "aggregate"))
 
     slowed(db, newer).forget_user("alice")
@@ -641,8 +644,8 @@ def test_replies_stay_if_they_are_named_and_all_others_go(chat: Chat) -> None:
     chat.use()
     chat.say("Bye", conversation="weather")
     assert request(chat) == ["Is it raining?", "Sunny.", "Bye"]
-    chat.say(HumanMessage(again.text, id=again.id), conversation="weather")
-    assert request(chat)[-1] == again.text, "but the user may"
+    with pytest.raises(ValueError, match="reply was forgotten is answered already"):
+        chat.say(HumanMessage(again.text, id=again.id), conversation="weather")
 
 
 def test_all_replies_can_stay(chat: Chat, db: Database[Document]) -> None:
@@ -758,6 +761,7 @@ def test_a_message_that_two_turns_answered_loses_both_replies(
     # The server that stored the replies may have a clock that is behind.
     earlier = {"$set": {"time": one.time - timedelta(hours=1)}}
     db["memory"].update_many({"role": "assistant"}, earlier)
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
 
     forget(chat.memory)
 
@@ -778,6 +782,7 @@ def test_a_forgotten_message_that_is_sent_again_is_refused(
     else:
         chat.fail(home)
         extract(chat, str(home.id), NewFact("Lives in Paris"))
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
     forget(chat.memory)
     chat.use()
 
@@ -804,6 +809,7 @@ def test_a_caller_that_sends_the_whole_conversation_does_not_bring_it_back(
     chat.say(whole[2])
     if as_dictionaries:
         whole = [{"role": m.type, "content": m.text, "id": m.id} for m in whole]
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
     forget(chat.memory)
     chat.use(replies=[AIMessage("ok", id="r3"), "ok"])
 
@@ -1000,6 +1006,7 @@ def test_a_forget_that_cannot_delete_the_old_threads_has_happened_all_the_same(
 ) -> None:
     chat.say("I live in Paris.")
     preview = chat.memory.preview("alice", the_fact(chat.memory).id)
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
     lost = Before("aggregate", 1, lambda: client.close())
     client = MongoClient[Document](MONGODB_URI, event_listeners=[lost])
 
@@ -1076,6 +1083,7 @@ def test_a_forget_cannot_come_between_the_check_and_the_commit_of_a_reply(
 
     assert [type(error) for error in refused] == [TimeoutError]
     assert said(chat)[-1] == "You live in Paris."
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
     forget(chat.memory)
     assert places_holding("Paris", db) == set()
 

@@ -1,6 +1,6 @@
 """The queries that more than one module needs. Each names its user.
 
-Only `closed_by` does not. It is a part of queries that do.
+`closed_by` and `newest` are parts of such queries, and `closing` is an update.
 """
 
 from collections.abc import Sequence

@@ -43,7 +43,8 @@ class Event:
     role: Literal["user", "assistant"]
     text: str
     time: datetime
-    extraction_failed: bool  # Also true while its facts are being extracted.
+    # Of a user's message: true until its facts are stored, so also while its turn waits or runs.
+    extraction_failed: bool
     # The reply's id, also after that reply was forgotten. None for a reply, and for a message whose
     # turn failed or still runs, and for a correction.
     answered_by: str | None

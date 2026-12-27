@@ -1,0 +1,44 @@
+name: newest
+
+# What the lock file does not hold: what a user gets who installs next month, and the oldest MongoDB.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: newest versions
+            sync: --upgrade
+            mongodb: "9.0.9"
+            tests: ""
+          - name: MongoDB 8.0
+            sync: --locked
+            mongodb: "8.0"
+            tests: not both_rankings and not made_by_mongodb
+    env:
+      UV_PYTHON: "3.15"
+      MONGODB_VERSION: ${{ matrix.mongodb }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # The install check clones it, and uv refuses a shallow clone.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync ${{ matrix.sync }}
+      - run: docker compose up -d --wait
+      - run: uv run --no-sync mypy
+      - run: uv run --no-sync pytest -m "${{ matrix.tests }}"
+      - run: tests/install.sh
+      - run: docker compose logs --tail 200
+        if: failure()

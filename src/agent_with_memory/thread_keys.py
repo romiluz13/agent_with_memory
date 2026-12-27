@@ -19,8 +19,9 @@ from itertools import batched
 
 from bson import ObjectId
 from langgraph.checkpoint.serde.types import INTERRUPT
-from pymongo import ReadPreference
+from pymongo import ReadPreference, WriteConcern
 from pymongo.collection import Collection
+from pymongo.read_concern import ReadConcern
 
 from agent_with_memory.documents import Document
 from agent_with_memory.thread_ids import own_id, owner, threads_of
@@ -33,6 +34,10 @@ RUN = "agent_with_memory_run"
 BATCH = 1000
 
 
+FORGOTTEN = (
+    "Something was forgotten meanwhile, so this stopped here. Send the message again, or call "
+    "again. What tools that ran have done is not undone."
+)
 NO_BRANCHES = (
     "A conversation has no branches, so nothing goes on from an earlier checkpoint. Call the agent "
     "without the checkpoint id, or in a new conversation."
@@ -70,7 +75,12 @@ class ThreadKeys:
 
     def __init__(self, collection: Collection[Document]) -> None:
         self._collection = collection
-        self._database = collection.database.with_options(read_preference=ReadPreference.PRIMARY)
+        # For the threads. A majority, because `threads_left` goes once they are deleted.
+        self._database = collection.database.with_options(
+            read_preference=ReadPreference.PRIMARY,
+            write_concern=WriteConcern("majority"),
+            read_concern=ReadConcern(),
+        )
 
     def begin(self, user: str) -> str:
         """The user's key, for something that begins now.
@@ -111,9 +121,7 @@ class ThreadKeys:
             # blocks the user until MongoDB gives its transaction up.
             count = {"$inc": {"writes": 1}}
             if not self._collection.update_one({**_of(user), "key": key}, count).matched_count:
-                raise ForgottenError(
-                    "Something was forgotten meanwhile, so nothing more was stored. Try again."
-                )
+                raise ForgottenError(FORGOTTEN)
 
         with patience():
             self.transaction(steps)
@@ -140,8 +148,9 @@ class ThreadKeys:
         """Take all the steps, or none. They run again if another process gets in between."""
         client = self._database.client
         with client.start_session() as session, session.bind(end_session=False):
-            primary = ReadPreference.PRIMARY
-            return session.with_transaction(lambda _: steps(), read_preference=primary)
+            # A majority, or a failover could undo a forget. Else both concerns are the client's.
+            read, write = ReadConcern("majority"), WriteConcern("majority")
+            return session.with_transaction(lambda _: steps(), read, write, ReadPreference.PRIMARY)
 
     def clear(self, user: str) -> None:
         """Delete the user's threads that are not under their key, and all the rest if they leave.

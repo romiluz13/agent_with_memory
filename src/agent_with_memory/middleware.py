@@ -50,8 +50,8 @@ logger = logging.getLogger(__name__)
 
 NOTHING_NEW = (
     "There is no new message. If one failed, send it again. But a message that was forgotten is "
-    "not stored again under its old id, and a turn that waited for approval cannot go on after "
-    "something was forgotten. Then send a new message."
+    "not stored again under its old id, one whose reply was forgotten is answered already, and a "
+    "turn that waited for approval cannot go on after something was forgotten. Send a new message."
 )
 
 
@@ -60,7 +60,7 @@ class Extractor(Protocol):
 
     `message` is the only source of facts. `previous_reply` is context, so that "yes, that one"
     can be understood. `current_facts` holds every current fact of the user,
-    the last to become current first.
+    the last stored or restored first.
 
     Return a `NewFact` for each fact found. Name in `replaces` the ids of the facts it makes untrue,
     and leave out a fact that may still be true.
@@ -132,14 +132,17 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
 
     def _begin_turn(self, state: TurnState, turn: Turn) -> dict[str, Any]:
         left_open = state.get("asked") or []
-        # A caller that sends the whole conversation may still have what the user has deleted.
-        messages = [m for m in state["messages"] if m.id not in turn.run.forgotten]
+        # A caller that sends the whole conversation may still have what the user has deleted, and
+        # questions whose replies are gone. Those are answered already, and are not asked again.
+        answered, unanswered = turn.forgotten_replies([str(m.id) for m in state["messages"]])
+        messages = [m for m in state["messages"] if m.id not in turn.run.forgotten | unanswered]
         came_back = len(messages) < len(state["messages"])
         if left_open:
             added = turn.added(left_open[-1])
             messages = [message for message in messages if message.id not in added]
         # If the call brought nothing new, the whole failed turn is tried again.
-        said = _said_now(messages, left_open) or [m for m in messages if m.id in left_open]
+        said = [m for m in _said_now(messages, left_open) if m.id not in answered]
+        said = said or [m for m in messages if m.id in left_open]
         try:
             if not said:
                 raise ValueError(NOTHING_NEW)
@@ -180,16 +183,21 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
     ) -> ToolMessage | Command[Any]:
-        self._refuse_old_approval(request)
-        return handler(request)
+        turn = self._refuse_tool(request)
+        result = handler(request)
+        # Again, before a hook such as a summary sends a model the history with this result.
+        turn.refuse_if_forgotten()
+        return result
 
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
     ) -> ToolMessage | Command[Any]:
-        await asyncio.to_thread(self._refuse_old_approval, request)
-        return await handler(request)
+        turn = await asyncio.to_thread(self._refuse_tool, request)
+        result = await handler(request)
+        await asyncio.to_thread(turn.refuse_if_forgotten)
+        return result
 
     def after_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any] | None:
         asked = _asked(state)  # Raises if other middleware ended the turn before the model call.
@@ -216,6 +224,7 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
 
     def _extract(self, turn: Turn, message_id: str) -> None:
         text, previous_reply, facts = turn.start_extraction(message_id)
+        turn.refuse_if_forgotten()
         found = self._extractor(text, previous_reply=previous_reply, current_facts=facts)
         # Raises if something was forgotten meanwhile, because what was found may repeat it.
         turn.set_facts(message_id, found)
@@ -228,12 +237,14 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     async def aafter_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any] | None:
         return await asyncio.to_thread(self.after_agent, state, runtime)
 
-    def _refuse_old_approval(self, request: ToolCallRequest) -> None:
+    def _refuse_tool(self, request: ToolCallRequest) -> Turn:
         """Every tool passes here, but only the first ones after a pause have waited."""
         state = cast(TurnState, request.state)
         turn = self._memory._turn(get_config())
+        turn.refuse_if_forgotten()
         if _asked(state)[-1] not in self._recalled.get(turn.run, {}):
             turn.refuse_if_older(state["began"])
+        return turn
 
     def _prepare(self, request: ModelRequest[Any]) -> tuple[ModelRequest[Any], dict[str, Any]]:
         """The request as the model gets it, and what to keep for the next one of the turn."""
@@ -241,6 +252,7 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         asked = _asked(state)
         carrier = asked[-1]  # The one that the reply follows.
         turn = self._memory._turn(get_config())
+        turn.refuse_if_forgotten()
         if added := _added_after(carrier, request.messages):
             # If this call fails, nothing in the thread tells them from what the user says next.
             turn.note_added(carrier, added)

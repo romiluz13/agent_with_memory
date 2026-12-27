@@ -19,10 +19,12 @@ from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models.chat_models import generate_from_stream
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
+from langchain_core.output_parsers.openai_tools import PydanticToolsParser
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from pydantic import Field, SecretStr
 
 from agent_with_memory import Fact, ModelExtractor, NewFact, UserMemoryMiddleware
+from agent_with_memory.model_extractor import FoundFacts
 
 
 class Claude(ChatAnthropic):
@@ -287,9 +289,15 @@ def test_a_fence_and_words_around_a_whole_answer_pass(answer: str) -> None:
 
 def test_what_does_not_fit_the_schema_reaches_no_log(caplog: pytest.LogCaptureFixture) -> None:
     misfit = {"facts": [{"text": "A", "replaces": "I am allergic to PEANUTS"}]}
+    answer = found_call(misfit, stop_reason="max_tokens")
+    # LangChain logs what does not fit a class, which shows that the log would be seen here.
+    with pytest.raises(ValueError):
+        PydanticToolsParser(tools=[FoundFacts]).invoke(answer)
+    assert "PEANUTS" in caplog.text, "the scan is blind"
+    caplog.clear()
 
     with pytest.raises(ValueError):
-        ask(found_call(misfit, stop_reason="max_tokens"))
+        ask(answer)
 
     assert "PEANUTS" not in caplog.text
 

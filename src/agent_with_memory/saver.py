@@ -1,6 +1,6 @@
 """The checkpointer that `memory.saver()` gives. `thread_keys.py` says why it is one of our own."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -10,9 +10,11 @@ from langgraph.checkpoint.base import (
     Checkpoint,
     CheckpointMetadata,
     CheckpointTuple,
+    DeltaChannelHistory,
 )
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.checkpoint.serde.types import RESUME
+from langgraph.types import Overwrite
 
 from agent_with_memory.thread_ids import make_thread_id, own_id, owner
 from agent_with_memory.thread_keys import CHECKPOINTS, RUN, WRITES, ThreadKeys
@@ -33,6 +35,8 @@ class ForgettingSaver(MongoDBSaver):
     def __init__(self, keys: ThreadKeys, client: Any, database: str, ttl: int | None) -> None:
         super().__init__(client, database, CHECKPOINTS, WRITES, ttl)
         self._keys = keys
+        # Reads the threads under the ids that MongoDB has, and begins no run.
+        self._plain = MongoDBSaver(client, database, CHECKPOINTS, WRITES, ttl)
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         """LangGraph calls this first in every run, and hands the same config to what follows."""
@@ -50,6 +54,27 @@ class ForgettingSaver(MongoDBSaver):
                 # Only noted, because this may be a call that just reads the old state.
                 settings[RUN] = replace(settings[RUN], from_earlier=True)
         return found and _given_back(found)
+
+    def get_delta_channel_history(
+        self, *, config: RunnableConfig, channels: Sequence[str]
+    ) -> Mapping[str, DeltaChannelHistory]:
+        """LangGraph reads ancestors here, one by one, for a channel such as Deep Agents' messages.
+
+        None of them begins a run, so they are read without what `get_tuple` asks for one.
+        """
+        return self._plain.get_delta_channel_history(config=self._keyed(config), channels=channels)
+
+    async def aget_delta_channel_history(
+        self, *, config: RunnableConfig, channels: Sequence[str]
+    ) -> Mapping[str, DeltaChannelHistory]:
+        config = self._keyed(config)
+        return await self._plain.aget_delta_channel_history(config=config, channels=channels)
+
+    def _keyed(self, config: RunnableConfig) -> RunnableConfig:
+        """The config of the run has its `Run`. That of `get_state` has none."""
+        if RUN in config["configurable"]:
+            return _stored(config)
+        return _with(config, thread_id=self._stored_id(config["configurable"]["thread_id"]))
 
     def list(self, config: RunnableConfig | None, **options: Any) -> Iterator[CheckpointTuple]:
         if config is not None:
@@ -129,6 +154,8 @@ def _without(value: Any, forgotten: frozenset[str]) -> Any:
     """The value of a channel without the messages that were forgotten."""
     if not forgotten:
         return value
+    if isinstance(value, Overwrite):
+        return Overwrite(_without(value.value, forgotten))
     if isinstance(value, list):
         return [message for message in value if not _is_one_of(forgotten, message)]
     if _is_one_of(forgotten, value):

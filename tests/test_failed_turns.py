@@ -642,6 +642,7 @@ def test_a_failed_extraction_can_be_tried_again_alone(chat: Chat) -> None:
 
 
 def test_a_retry_that_fails_says_so_and_loses_nothing(chat: Chat) -> None:
+    chat.use(fails_once(scripted_extractor))
     chat.say("I live in Paris.")
     message = chat.memory.events("alice", "first")[0]
     before = chat.memory.current_facts("alice")

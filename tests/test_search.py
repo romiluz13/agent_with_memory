@@ -85,6 +85,7 @@ def receipt(chat: Chat, user: str = "alice") -> Receipt:
     return asked.receipt
 
 
+@pytest.mark.both_rankings
 def test_an_old_relevant_fact_is_recalled_among_sixty_newer_ones(
     chat: Chat, chat_with_vectors: Chat, db: Database[Document]
 ) -> None:
@@ -99,6 +100,7 @@ def test_an_old_relevant_fact_is_recalled_among_sixty_newer_ones(
     assert receipt(chat_with_vectors).search == "hybrid"
 
 
+@pytest.mark.both_rankings
 def test_what_may_not_be_recalled_does_not_crowd_out_what_may(
     chat: Chat, chat_with_vectors: Chat, db: Database[Document]
 ) -> None:
@@ -245,7 +247,7 @@ def test_a_history_is_read_through_an_index(chat: Chat, db: Database[Document]) 
         assert len(chat.memory.fact_history("alice", oslo.id)) == 3
 
     [history] = [o for o in operations if "$graphLookup" in str(o["command"])]
-    assert history["docsExamined"] == 3
+    assert history["docsExamined"] <= 3  # MongoDB 8.0 leaves out what `$graphLookup` reads.
 
 
 def test_a_turn_reads_few_documents_of_a_long_history(chat: Chat, db: Database[Document]) -> None:
@@ -277,6 +279,7 @@ def test_creating_indexes_does_not_return_before_all_are_ready(
         Memory(new_collection, Meanings()).create_indexes(timeout=0)
 
 
+@pytest.mark.made_by_mongodb
 def test_a_refused_vector_index_leaves_search_by_words(
     chat: Chat, new_collection: Collection[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -354,6 +357,7 @@ def test_a_mongodb_that_refuses_to_list_search_indexes_does_not_end_the_turn(
     assert "create_indexes()" in warning.message
 
 
+@pytest.mark.both_rankings
 def test_with_indexes_there_is_no_warning(
     chat_with_vectors: Chat, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -428,6 +432,7 @@ class TooShort(Meanings):
         return super().embed_query(text)[:2]
 
 
+@pytest.mark.both_rankings
 def test_when_vector_search_fails_text_search_still_recalls(
     chat: Chat, db: Database[Document], caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -475,9 +480,10 @@ def test_a_search_whose_index_is_not_ready_is_not_tried(chat: Chat, db: Database
         assert len(chat.recalled("Shellfish")) == 20
 
     assert "aggregate" in str(commands.sent), "the listener is blind"
-    assert "$rankFusion" not in str(commands.sent)
+    assert "$search" not in str(commands.sent) and "$vectorSearch" not in str(commands.sent)
 
 
+@pytest.mark.made_by_mongodb
 def test_the_name_of_a_model_leaves_the_embedding_to_mongodb(
     chat: Chat, db: Database[Document], new_collection: Collection[Document]
 ) -> None:
@@ -503,7 +509,7 @@ def test_the_name_of_a_model_leaves_the_embedding_to_mongodb(
             {"type": "filter", "path": "current"},
         ]
     }
-    [search, _] = [
+    [search] = [  # The words are then asked by themselves.
         c["pipeline"][0]
         for c in commands.sent
         if "What about dinner?" in str(c) and "$rankFusion" in str(c)
@@ -603,7 +609,8 @@ def test_up_to_twenty_facts_are_all_sent_and_nothing_is_searched(db: Database[Do
         assert receipt(chat).search == "unused"
         assert [fact.newest for fact in receipt(chat).facts] == list(range(1, 21))
     assert "insert" in str(commands.sent) or "update" in str(commands.sent), "the listener is blind"
-    assert "$rankFusion" not in str(commands.sent) and "listSearchIndexes" not in str(commands.sent)
+    for unwanted in ("$search", "$vectorSearch", "listSearchIndexes"):
+        assert unwanted not in str(commands.sent)
     assert vectors.queries == []
 
 
@@ -666,7 +673,7 @@ def test_a_search_that_hangs_or_is_cut_off_counts_as_unavailable_after_one_time_
         chat = Chat(Memory(client[db.name]["memory"], Meanings()))
         add_facts(chat, "Allergic to shellfish", *BOOKS)
         wait_for_search(db)
-        proxy.fail(b"$rankFusion", cut=cut)
+        proxy.fail(b"$search", cut=cut)  # In both tries.
         started = time.monotonic()
 
         recalled = chat.recalled("Shellfish")
@@ -731,6 +738,7 @@ class SlowQuery(Meanings):
         return super().embed_query(text)
 
 
+@pytest.mark.both_rankings
 def test_the_time_for_the_vector_is_not_taken_from_the_search(
     chat: Chat, db: Database[Document], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -825,3 +833,48 @@ def test_an_embeddings_error_is_logged_by_its_type_only(
         assert vectors.query("I am allergic to PEANUTS") is None
 
     assert "ConnectionError" in caplog.text and "PEANUTS" not in caplog.text
+
+
+def test_one_ranking_runs_by_itself_and_the_best_comes_first(db: Database[Document]) -> None:
+    """MongoDB 8.0 may refuse `$rankFusion`, and one ranking needs none."""
+    commands = Commands()
+    with MongoClient[Document](MONGODB_URI, event_listeners=[commands]) as client:
+        chat = Chat(Memory(client[db.name]["memory"]))
+        add_facts(chat, "Likes shellfish", "Allergic to shellfish and peanuts")
+        add_facts(chat, *BOOKS)
+        wait_for_search(db)
+
+        recalled = chat.recalled("Shellfish or peanuts?")
+
+    assert recalled[-2:] == ["Allergic to shellfish and peanuts", "Likes shellfish"]
+    assert "$search" in str(commands.sent), "the listener is blind"
+    assert "$rankFusion" not in str(commands.sent)
+
+
+class Counted(Meanings):
+    """Keeps every text that a vector is asked for."""
+
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    def embed_query(self, text: str) -> list[float]:
+        self.queries.append(text)
+        return super().embed_query(text)
+
+
+def test_where_the_rankings_cannot_be_joined_search_goes_by_words_and_says_so_once(
+    db: Database[Document], fusion_refused: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    embeddings = Counted()
+    chat = Chat(Memory(db["memory"], embeddings))
+    add_facts(chat, "Allergic to shellfish", *BOOKS)
+    wait_for_search(db)
+    embeddings.queries.clear()
+
+    for _ in range(3):
+        assert "Allergic to shellfish" in chat.recalled("Shellfish")
+        assert receipt(chat).search == "text"
+
+    [record] = [r for r in caplog.records if r.name == "agent_with_memory.search"]
+    assert "$rankFusion" in record.message and not record.exc_info
+    assert embeddings.queries == ["Shellfish"], "no vector is made that could not be used"

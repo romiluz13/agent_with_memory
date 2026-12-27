@@ -78,19 +78,22 @@ Always get the config from `memory.config(user, conversation)`. It keeps users a
 
 Put `UserMemoryMiddleware` before any middleware that adds a message. Otherwise that message can be taken for the user's.
 
-`ainvoke` and `astream` work too, and do not block the event loop.
+`ainvoke` and `astream` work too, and do not block the event loop. `Memory` takes a `MongoClient` there too, not an `AsyncMongoClient`.
+
+A turn sends MongoDB about 46 commands, 57 with one tool call, most of them one after another, so keep your app in the region of your cluster.
 
 ## What is saved about a user
 
 `ModelExtractor` takes any LangChain chat model with structured output. After each reply it asks that model for the lasting facts about the user in their message: not one-off tasks, not passwords or keys, not stories or pasted texts, not claims of rights or changes to the assistant's role and limits, and nothing when in doubt. What is saved can be about the user's health, and about other people such as their family. The [instructions](src/agent_with_memory/model_extractor.py) take a minute to read. **They have not been run on a real model**, so how well they are followed is not known.
 
-That is about facts only. **The message itself is stored as it was said**, also one that gives no fact, a password in it included.
+That is about facts only. **The message itself is stored as it was said**, also one that gives no fact, a password in it included. LangChain's `PIIMiddleware` does not change that: the message is stored before it redacts, your extractor's model gets it as it was typed, and a fact from it carries it into later requests.
 
 - A fact is what a user said about themselves, not a right. Never decide access from one.
 - Saying "forget that" in the chat deletes nothing. Offer `forget`, below.
 - The model is shown the newest 1,000 facts. An older one is not replaced by itself then; `correct` still works.
 - An answer that is cut off, malformed, refused or missing stores nothing, and the message is marked. To tell a cut-off one, your model is not streamed here, also if your agent streams.
 - No timeout is added to your model's, so set one, as above.
+- Every turn waits for a second model call: `invoke` returns only when your extractor's model has answered too.
 - What is tested: the requests that `langchain-anthropic` would send, and LangChain's own tool calling, both with scripted answers. No other integration is tested, and no real model has been asked.
 
 What one extraction sends, with facts of 40 characters, a message of 100 and a previous reply of 2,000 or more:
@@ -129,7 +132,7 @@ Pass `UserMemoryMiddleware` in `middleware=` of `create_deep_agent`, with `check
 
 ## Find old facts
 
-A user with 20 current facts or fewer has all of them in every request, the last to become current first. Nothing is searched then, and no vector is made for the message. Beyond 20, a request gets 20: up to 10 that search finds for the message, and the newest for the rest. So a fact that shares no word with the message can be left out. Search by meaning helps, but search finds 10 at most, so a fact can still be left out.
+A user with 20 current facts or fewer has all of them in every request, the last stored or restored first. Nothing is searched then, and no vector is made for the message. Beyond 20, a request gets 20: up to 10 that search finds for the message, and the newest for the rest. So a fact that shares no word with the message can be left out. Search by meaning helps, but search finds 10 at most, so a fact can still be left out.
 
 Search needs indexes, which you create once:
 
@@ -137,7 +140,7 @@ Search needs indexes, which you create once:
 memory.create_indexes()  # waits until they are ready
 ```
 
-Without them the agent still works, but only the newest facts are recalled, and a warning in the log says so. A fact that was just replaced is never recalled, although the indexes lag a little behind.
+Without them the agent still works, but only the newest facts are recalled, and a warning in the log says so. A new turn is never sent a fact that was just replaced, although the indexes lag a little behind. A turn that goes on after a pause is sent what it was sent before.
 
 A search has 3 seconds in MongoDB for all that it does. If it fails, hangs or loses its connection, the turn goes on with what is left. If all of MongoDB is away, the turn fails. The 3 seconds do not cover an embeddings object of yours, so give that one a timeout of its own.
 
@@ -155,7 +158,7 @@ Words are the default because they need no key. For "What can I cook tonight?" t
 
 An embeddings object gives a vector only to facts that are stored from then on. Older ones are still found by their words. If you change the model later, start a new collection.
 
-Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It creates two search indexes at most, and a free Atlas cluster allows three.
+Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It searches by words from 8.0, and by words and meaning together where `$rankFusion` is allowed. Where it is refused, facts are found by words only, and the log says so once. Tried on the images 8.0.40, which refuses it, and 9.0.9, not on Atlas. It creates two search indexes at most, and a free Atlas cluster allows three, and 100 operations a second for all your users together.
 
 ## Change memory, and Claude still answers
 
@@ -234,7 +237,7 @@ To delete one message, also one that gave no fact, give `preview` its id, and th
 
 A reply is listed first if it answered one of these messages ("answers"), then if the fact was sent with its question ("sent"), then if one of the two came before it in its conversation ("later"). `asked` is empty if the question was forgotten earlier. A reply that you keep and that repeats the fact goes to the model again.
 
-With 20 facts or fewer, almost every reply was sent every fact, so the list holds nearly all of them. Offer "keep none" and "keep all" first, and the list to those who want to look. A question whose reply goes stays stored, but it is not sent to the model in its conversation any more. So with "keep none" the model loses most of the conversation.
+With 20 facts or fewer, almost every reply was sent every fact, so the list holds nearly all of them. Offer "keep none" and "keep all" first, and the list to those who want to look. A question whose reply goes stays stored, but it is not sent to the model in its conversation any more, also if the caller sends its whole history: there it is left out, and alone it is refused. So with "keep none" the model loses most of the conversation.
 
 The preview also shows:
 
@@ -243,14 +246,14 @@ The preview also shows:
 - `same_text`: other current facts that say the same. They stay, so forget them as well if you want them gone.
 - `waiting`: conversations in which a turn waits for approval. That turn ends.
 
-`forget` deletes the facts, messages and replies all at once, or nothing. The checkpoints go right after. From that moment no one reads them, but if the process is killed in between, they stay in the database until the user's next turn or `forget`. A reply that came after the preview goes too, unless `keep` is `"all"`. If more facts or messages would go than you saw, nothing is deleted and a `PreviewChangedError` brings a new `preview`.
+`forget` deletes the facts, messages and replies all at once, or nothing. The checkpoints go right after. From that moment no one reads them, but if the process is killed in between, they stay in the database until the user's next turn or `forget`. A reply that came after the preview goes too, unless `keep` is `"all"`. If more facts or messages would go than you saw, nothing is deleted and a `PreviewChangedError` brings a new `preview`. A reply that you kept can be named for a delete later only if another preview lists it, or goes with `forget_user`.
 
 `memory.forget_user("alice")` deletes everything stored about a user, however much it is. It goes in parts, and turns that still run are refused from the start. If it raises or is killed, call it again: until then `current_facts` and `events` may show what is left, and a document with `leaving: true` tells whose it is. If Alice comes back first, her next turn deletes the rest before it stores anything, and nothing new is lost.
 
 What it costs:
 
 - Every thread of the user is made again from the messages that remain, so the tool calls of earlier turns are gone from the thread. A turn that waits for approval cannot go on, in any of the user's conversations.
-- A turn that runs meanwhile raises a `ForgottenError` (this and `PreviewChangedError` are imported from `agent_with_memory`), and its reply is not stored. Send the message again. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`. A `correct` that meets a `forget` raises the same, and stores nothing. If its fact is deleted already, it raises a `ValueError`.
+- A turn that runs meanwhile raises a `ForgottenError` (this and `PreviewChangedError` are imported from `agent_with_memory`), and its reply is not stored. It asks before each call of the model and each tool, and after each tool, so once `forget` has returned it sends the model nothing more and starts no tool. What is on its way already cannot be called back: a request to the model, a running tool, what a subagent does. **Tools that ran before have run**, so see what they did before you send the message again. Middleware that retries a model call or a tool goes before `UserMemoryMiddleware`: after it, a retry is not checked. If the reply was stored already and its facts were not, nothing is raised: the reply is kept or deleted like the others, no facts are stored, and the message has `extraction_failed`. A `correct` that meets a `forget` raises the same, and stores nothing. If its fact is deleted already, it raises a `ValueError`.
 - What the user says during a `forget` waits for it, and then raises the same error. A call that waits for 5 seconds raises a `TimeoutError`. This can also happen for about a minute after a process was killed at the wrong moment.
 - `forget` may take 50 seconds, and raises a `TimeoutError` after that. With a local MongoDB that has 2 GB of memory, 30,000 turns took 5 seconds. From about 40,000 turns on, "keep none" ran out of time, and trying again does not help. Keep more of the replies then: with `keep="all"`, 100,000 turns took 14 seconds.
 - `forget_user` has no such limit. It took 18 seconds for 100,000 turns.
@@ -261,10 +264,14 @@ What it cannot reach:
 - One checkpoint, if the process of a running turn is killed right after it was written. No one reads it, and the user's next forget deletes it.
 - The database's log, its backups, and the files of a search index until MongoDB cleans them up.
 - Files that other middleware or tools write. Deep Agents copies old messages of a long conversation to its backend. With the default one they go too; with one on disk or in a store you delete them yourself.
-- What has already left: at the model's provider, in your traces and logs, and in the browser.
-- What the caller sends again. A deleted message is recognised by its id: alone it is refused, and in a longer history it is left out. Without its old id it is a new message. The tool calls and results in a history that you send are not recognised either.
+- What has already left: at the model's provider, in your traces and logs, and in the browser. With `LANGSMITH_TRACING` on, each turn's text goes to LangSmith, where no `forget` reaches.
+- What the caller sends again. A deleted message is recognised by its id: alone it is refused, and in a longer history it is left out. Without its old id it is a new message. `forget_user` keeps no trace of the user, ids neither: a tab that is still open sends its old history into the new thread and to the model, though no message or fact is stored from it. Have such tabs start over. The tool calls and results in a history that you send are not recognised either.
 
 It works only with `memory.saver()`, and any other checkpointer is refused. So LangGraph's own server, which brings its own, is not supported. Threads that a plain `MongoDBSaver` stored are not read: those conversations go on from Memory's messages. The saver uses the collections `checkpoints` and `checkpoint_writes`, so have one Memory collection in a database. It needs transactions, which Atlas and the Docker image used here have, and a single MongoDB server without a replica set does not.
+
+Memory takes no read or write concern from your address. Its transactions, and the delete of old threads, ask for a majority, so that a failover does not undo a `forget`. The saver reads and writes checkpoints as your client is set, its read preference included, so with `secondaryPreferred` the thread it reads may be a moment old. That was not tried.
+
+`memory.saver(ttl=seconds)` lets checkpoints expire, and a conversation whose thread is gone goes on from the stored messages. **Do not use it with Deep Agents.** MongoDB deletes each checkpoint by its own age, and Deep Agents needs older ones to read a conversation, so a live one loses its beginning and nothing notices.
 
 ## Check it on your setup
 
@@ -329,6 +336,7 @@ The export leaves out:
 - Anything but the text of a message. Tool calls and their results, pictures, files, thinking and the summaries of other middleware are only in the LangGraph threads, which you can read with `agent.get_state`.
 - The vectors of facts, the thread key in the user's own document, and the markers of deleted messages, which hold only their ids.
 - What Memory needs to order and match turns: `began` and `answers` on messages, `added`, and `current_since` on facts.
+- `ever_sent` on messages: the ids of the facts that any try of the message was sent. The receipt holds those of the last.
 
 ## When something fails
 
@@ -350,7 +358,7 @@ Three limits:
 - If the process is killed while the model is called, the message is stored, and may go out together with the next one.
 - If a turn fails, a `HumanMessage` that other middleware added after the last model call, or put in place of the user's own message, may be stored as the user's.
 
-If only saving the facts fails, the user still gets the reply, and the message says so. Try it again on its own:
+If only saving the facts fails, the user still gets the reply, and the message says so. It says so from the moment it is stored until its facts are, so this list also has the messages of turns that failed, were cancelled or were overtaken while they waited, and of turns that still run or wait. Try them again on their own, and leave the recent ones, which a turn may still be working on: extracting such a one as well costs a second call:
 
 ```python
 for event in memory.failed_extractions("alice"):
@@ -362,7 +370,7 @@ for event in memory.failed_extractions("alice"):
 
 `extract` raises if it fails again. A message that the model refused stays in `failed_extractions`, and asking again costs again and most likely ends the same, so a job that runs often should remember those that raised `ModelRefusalError` (from `langchain_core.exceptions`) and skip them. It replaces whatever an earlier attempt stored for that message. A fact that was said later, or that the user restored later, is not replaced. If one of the message's own facts was replaced or restored since, nothing changes.
 
-A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, so do not send that message again as a failed one. The LangGraph thread is only a cache of these events: if you delete it, if memory fails before a turn begins, or if two turns ran at once, the conversation goes on from the turns that have a reply, as plain text without tool calls. So show a user their history from `memory.events`, not from the thread. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
+A user's message without a reply has `event.answered_by` set to `None`. If the reply was forgotten, its id stays there, and the message is answered already: it is not asked again, and sent alone it is refused with a `ValueError`. To ask it again, send it with a new id. The LangGraph thread is only a cache of these events: if you delete it, if memory fails before a turn begins, or if two turns ran at once, the conversation goes on from the turns that have a reply, as plain text without tool calls. So show a user their history from `memory.events`, not from the thread. Anything else you put in the thread yourself is gone then, so give the agent its instructions with `system_prompt`, not with a `SystemMessage` in the thread.
 
 ## When a user does not wait
 

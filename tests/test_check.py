@@ -112,6 +112,20 @@ def test_a_check_called_from_python_leaves_the_apps_search_as_it_was(
     assert vars(memory._search) == before, "the app's object would go on noting its errors"
 
 
+@pytest.mark.parametrize("known", [False, True], ids=["found by the check", "known from a turn"])
+def test_where_the_rankings_cannot_be_joined_the_search_line_says_by_words(
+    db: Database[Document], fusion_refused: None, capsys: pytest.CaptureFixture[str], known: bool
+) -> None:
+    memory = used(db)
+    memory._search._joins = not known
+
+    _, verdicts, printed = run(memory, capsys)
+
+    verdict, detail = lines(printed)["search"]
+    assert (verdicts["search"], verdict) == ("PASS", "PASS"), printed
+    assert "by words" in detail and "$rankFusion" in detail
+
+
 def test_the_scan_names_every_place_of_one_user_that_holds_a_text(
     db: Database[Document],
 ) -> None:

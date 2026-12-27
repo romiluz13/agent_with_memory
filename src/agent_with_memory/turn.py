@@ -21,7 +21,7 @@ from agent_with_memory.documents import (
 )
 from agent_with_memory.queries import closed_by, closing, current, facts_by_id, newest, own_event
 from agent_with_memory.search import Search
-from agent_with_memory.thread_keys import Run, ThreadKeys
+from agent_with_memory.thread_keys import FORGOTTEN, ForgottenError, Run, ThreadKeys
 from agent_with_memory.time_limits import patience
 
 # Recall gives all current facts up to this many. Of more it gives this many: up to `FOUND` that
@@ -57,11 +57,27 @@ class Turn:
         """Store what the user said. Of a message that is already stored only `began` changes."""
         now = datetime.now(UTC)
         # A moment apart, so that a message can correct the one before it.
+        # Marked as having no facts as they are stored, so that nothing said can be lost unseen.
         events = [
             self._new_event("user", message, now + timedelta(milliseconds=place))
+            | {"extraction_failed": True}
             for place, message in enumerate(messages)
         ]
         self._write(lambda: self._store_events(events, self.run.began))
+
+    def forgotten_replies(self, ids: Sequence[str]) -> tuple[set[str], set[str]]:
+        """Of these messages of the conversation, those whose last reply was forgotten.
+
+        And of those, the ones that have no other reply either. Asked of the events, because the
+        thread may be gone, and a caller may still have all of it.
+        """
+        if not self.run.forgotten:
+            return set(), set()
+        mine = {**self._here, "_id": {"$in": ids}, "answered_by": {"$in": [*self.run.forgotten]}}
+        lost = [event["_id"] for event in self._collection.find(mine, {"_id": 1})]
+        replies = {**self._here, "role": "assistant", "answers": {"$in": lost}}
+        kept = self._collection.find(replies, {"answers": 1})
+        return set(lost), set(lost) - {id for reply in kept for id in reply["answers"]}
 
     def count_replies(self) -> int:
         """How many replies are stored in this conversation."""
@@ -78,8 +94,9 @@ class Turn:
 
         The thread is right if it was made from every reply. So a reply counts although all its
         messages were forgotten: it will never be in a thread. It does not count if one of its
-        messages is sent again, or if its turn began after this one, because the message or the turn
-        is not in its place then. The next turn finds the count too low and puts that right.
+        messages is sent again without it, or if its turn began after this one, because the message
+        or the turn is not in its place then. The next turn finds the count too low and puts that
+        right.
         """
         in_order = [("began", ASCENDING), ("time", ASCENDING)]
         events = {event["_id"]: event for event in self._collection.find(self._here).sort(in_order)}
@@ -121,10 +138,20 @@ class Turn:
         ]
         receipt = {"search": searched, "facts": seen}
         # Raises if one of the facts was forgotten meanwhile, before any model is sent it.
-        self._write(lambda: self._update(asked[-1], {"receipt": receipt}))
+        # The receipt is that of this try. A reply of an earlier one may repeat what that one sent.
+        sent = {"$set": {"receipt": receipt}, "$addToSet": {"ever_sent": {"$each": [*chosen]}}}
+        self._write(lambda: self._collection.update_one(self._message(asked[-1]), sent))
         return [to_fact(document) for document in chosen.values()]
 
     # At each call of the model or a tool
+
+    def refuse_if_forgotten(self) -> None:
+        """Raise a `ForgottenError` if something was forgotten since the run began.
+
+        What the turn holds may repeat it. What is on its way already cannot be called back.
+        """
+        if not self._keys.is_current(self.run):
+            raise ForgottenError(FORGOTTEN)
 
     def recalled(self, message_id: str) -> list[Fact]:
         """The facts that recall chose for this message, read back by its receipt.
@@ -176,11 +203,9 @@ class Turn:
         """What an extractor needs for this message of the user.
 
         Gives its text, the reply before it, and the facts that are current apart from what the
-        message itself has changed. The message counts as failed until `set_facts` is done, so that
-        a crash in between shows too.
+        message itself has changed.
         """
         event = self._own_event(message_id)
-        self._mark_extraction(message_id, failed=True)
         replies = {**self._here, "role": "assistant", "time": {"$lt": event["time"]}}
         previous = newest(self._collection, replies, "time", 1)
         own = [fact["_id"] for fact in self._facts_from(message_id)]
@@ -208,7 +233,7 @@ class Turn:
             earlier = self._facts_from(message_id)
             if not any(fact["changes"] for fact in earlier):
                 self._store_facts(event, earlier, facts, embedded)
-            self._mark_extraction(message_id, failed=False)
+            self._update(message_id, {"extraction_failed": False})
 
         self._write(store)
 
@@ -293,10 +318,6 @@ class Turn:
 
     def _update(self, message_id: str, fields: Document) -> None:
         self._collection.update_one(self._message(message_id), {"$set": fields})
-
-    @patience()
-    def _mark_extraction(self, message_id: str, *, failed: bool) -> None:
-        self._update(message_id, {"extraction_failed": failed})
 
     def _own_event(self, message_id: str) -> Document:
         return own_event(self._collection, self._user, message_id)

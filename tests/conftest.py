@@ -28,6 +28,7 @@ from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.types import Command
 from pydantic import Field
 from pymongo import MongoClient
+from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import ConnectionFailure, OperationFailure
 
@@ -131,6 +132,20 @@ class Meanings(Embeddings):
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         assert all(text.strip() for text in texts), "providers refuse an empty text"
         return [self.embed_query(text) for text in texts]
+
+
+@pytest.fixture
+def fusion_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A MongoDB that refuses `$rankFusion`, as the 8.0.40 image does."""
+    aggregate = Collection.aggregate
+
+    def refuses(collection: Any, pipeline: list[Document], *args: Any, **kwargs: Any) -> Any:
+        if "$rankFusion" in pipeline[0]:
+            said = {"codeName": "QueryFeatureNotAllowed"}
+            raise OperationFailure("$rankFusion is not allowed", 224, said)
+        return aggregate(collection, pipeline, *args, **kwargs)
+
+    monkeypatch.setattr(Collection, "aggregate", refuses)
 
 
 @pytest.fixture(scope="session")

@@ -1,4 +1,4 @@
-"""`Memory`: all that an application calls to show a user's facts, and to change and delete them."""
+"""`Memory`: what an application calls to show a user's facts, and to change and delete them."""
 
 from collections.abc import Collection as Ids
 from datetime import UTC, datetime
@@ -8,8 +8,10 @@ from bson import ObjectId
 from langchain_core.embeddings import Embeddings
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.mongodb import MongoDBSaver
-from pymongo import ASCENDING, DESCENDING, ReadPreference
+from pymongo import ASCENDING, DESCENDING, ReadPreference, WriteConcern
+from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.collection import Collection
+from pymongo.read_concern import ReadConcern
 
 from agent_with_memory.documents import (
     Document,
@@ -51,9 +53,17 @@ class Memory:
     def __init__(
         self, collection: Collection[dict[str, Any]], embeddings: Embeddings | str | None = None
     ) -> None:
+        if isinstance(collection, AsyncCollection):
+            # Also in an async app: there the calls run in a thread.
+            raise TypeError("Use a collection of a MongoClient, not of an AsyncMongoClient.")
         in_utc = collection.codec_options.with_options(tz_aware=True)
-        # Only the primary, because another member may still have what was just forgotten.
-        self._collection = collection.with_options(in_utc, ReadPreference.PRIMARY)
+        # Only the primary, because another member may still have what was just forgotten. And no
+        # concern of the client's. In our transactions PyMongo would send its write concern with
+        # each write, which MongoDB refuses, and most read concerns are refused with a search or in
+        # a transaction. The server's own are used, and a transaction asks for a majority.
+        self._collection = collection.with_options(
+            in_utc, ReadPreference.PRIMARY, WriteConcern(), ReadConcern()
+        )
         self._search = Search(self._collection, embeddings)
         self._keys = ThreadKeys(self._collection)
         self._forgetting = Forgetting(self._collection, self._keys)
@@ -132,7 +142,7 @@ class Memory:
             raise ValueError(f"User {user!r} has no replaced fact {fact_id!r}.")
 
     def current_facts(self, user: str) -> list[Fact]:
-        """All the user's current facts, the last to become current first."""
+        """All the user's current facts, the last stored or restored first."""
         found = newest(self._collection, current(user), "current_since")
         return [to_fact(fact) for fact in found]
 
@@ -177,7 +187,10 @@ class Memory:
         return [conversation["_id"] for conversation in found]
 
     def failed_extractions(self, user: str) -> list[Event]:
-        """The user's messages that say `extraction_failed`, oldest first. See `extract`."""
+        """The user's messages that say `extraction_failed`, oldest first.
+
+        Also those of a turn that still runs or waits. See `UserMemoryMiddleware.extract`.
+        """
         failed = {"kind": "event", "user": user, "extraction_failed": True}
         return [to_event(event) for event in self._collection.find(failed).sort("time", ASCENDING)]
 

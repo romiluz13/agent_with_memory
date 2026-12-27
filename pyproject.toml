@@ -37,6 +37,11 @@ pythonpath = ["demo"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
+# What the MongoDB 8.0 image cannot do, so the weekly job leaves these tests out there.
+markers = [
+    "both_rankings: search by words and meaning together, which needs $rankFusion",
+    "made_by_mongodb: vectors that MongoDB makes, whose index 8.0 never gets ready",
+]
 
 [dependency-groups]
 dev = [

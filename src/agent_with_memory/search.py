@@ -1,8 +1,8 @@
 """Hybrid search over the facts. `Memory` creates its indexes, and a `Turn` searches.
 
 Text search finds shared words, vector search finds shared meaning, and MongoDB joins the two by
-rank. Both indexes read the field "statement", which only facts have. A message has its words in
-"text", so no search index holds them, and no vector is stored for them.
+rank where both are asked. Both indexes read the field "statement", which only facts have. A message
+has its words in "text", so no search index holds them, and no vector is stored for them.
 """
 
 import logging
@@ -27,6 +27,8 @@ FILTERS = {"kind": "token", "user": "token", "current": "boolean"}
 QUERY_CHARACTERS = 1000
 # How many times more to fetch than asked for, because some results turn out to be out of date.
 OVER_FETCH = 5
+# MongoDB's code for a feature it has but does not allow, as the 8.0 image does with `$rankFusion`.
+NOT_ALLOWED = 224
 
 
 class Search:
@@ -42,6 +44,7 @@ class Search:
         self._kinds = {"text", "vector"} if self._vectors else {"text"}
         self._missing = self._kinds  # Until the first look.
         self._looked = self._warned = False
+        self._joins = True  # Until MongoDB refuses to join two rankings.
 
     def create_indexes(self, timeout: float) -> None:
         """Create the indexes that are missing, and wait until all of them answer queries."""
@@ -80,8 +83,10 @@ class Search:
             self.look()
             return [], "unused"
         vector = None
+        unready = self._warned and "vector" in self._missing
+        unjoinable = not self._joins and "text" in self._kinds - self._missing
         # Before the time limit, which is for MongoDB. An embeddings object needs its own.
-        if self._vectors and not (self._warned and "vector" in self._missing):
+        if self._vectors and not (unready or unjoinable):
             vector = self._vectors.query(query)
         with search_patience():
             return self._try(query, vector, where, limit)
@@ -102,8 +107,12 @@ class Search:
         while pipelines:
             try:
                 return self._run(pipelines, where, limit), _searched(pipelines)
-            except PyMongoError:  # Also a timeout or a lost connection.
-                logger.exception("Search by %s failed", " and ".join(pipelines))
+            except PyMongoError as error:  # Also a timeout or a lost connection.
+                if len(pipelines) == 2 and getattr(error, "code", None) == NOT_ALLOWED:
+                    self._joins = False  # Said once: it will be refused every time.
+                    logger.warning("MongoDB refuses $rankFusion, so facts are found by words only.")
+                else:
+                    logger.exception("Search by %s failed", " and ".join(pipelines))
                 # Making the vector may be what failed, so try once more with text alone.
                 if not pipelines.pop("vector", None):
                     break
@@ -112,9 +121,12 @@ class Search:
     def _run(
         self, pipelines: dict[str, list[Document]], where: Document, limit: int
     ) -> list[Document]:
+        ranking = [{"$rankFusion": {"input": {"pipelines": pipelines}}}]
+        if len(pipelines) == 1:  # By itself, so that it needs no `$rankFusion`.
+            [ranking] = pipelines.values()
         found = self._collection.aggregate(
             [
-                {"$rankFusion": {"input": {"pipelines": pipelines}}},
+                *ranking,
                 {"$match": where},
                 {"$limit": limit},
                 {"$project": {"embedding": 0}},
