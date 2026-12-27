@@ -91,7 +91,8 @@ def record(page: Page, film: Film) -> None:
     page.goto(URL)
     expect(page.locator("#notice")).to_contain_text("scripted here")
     button(page, "Start over").click()
-    button(page, "Delete all").click()
+    with page.expect_event("load"):  # The page loads itself again.
+        button(page, "Delete all").click()
     expect(page.locator("#facts")).to_contain_text("Nothing yet")
     expect(page.locator("#turns")).to_contain_text("is empty")
     page.add_style_tag(content=CAPTION)

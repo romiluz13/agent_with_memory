@@ -4,7 +4,8 @@ const $ = (selector) => document.querySelector(selector);
 
 let state = null;
 let conversation = location.hash.slice(1) || null;
-// id -> a message that the server may not have: on its way, or `lost`. Its words stay until it does.
+// id -> a message that the server may not have: on its way, or `lost`, and then `read` if the state was
+// read without it. Its words stay until the server has it, or the person removes it.
 const unsent = new Map();
 const problems = new Map(); // message id -> what went wrong with it, as the server said it
 const askedToFail = new Set();
@@ -17,6 +18,8 @@ const usedIn = new Map(); // fact id -> where it was used, at the last drawing
 const stamped = new Map(); // fact id -> when that changed
 let forgot = false; // After a forget, the page stops telling how to begin.
 let poll = 0;
+let reads = 0, drawn = 0; // Reads of the state that began, and the number of the newest one drawn.
+let onWay = 0, leaving = false; // Messages of this tab on their way, and whether it reloads on purpose.
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -32,7 +35,10 @@ function el(tag, props = {}, ...children) {
 
 const quote = (text) => `“${text}”`;
 const button = (label, onclick, props = {}) => el('button', { type: 'button', onclick, ...props }, label);
-const announce = (text) => { $('#said').textContent = text; };
+function announce(text) {
+  $('#said').textContent = text; // Emptied again, because it may quote what is forgotten later.
+  setTimeout(() => { if ($('#said').textContent === text) $('#said').textContent = ''; }, 5000);
+}
 const SILENT = 'The demo is not answering. Is it still running in your terminal?';
 const said = (error) => (error instanceof TypeError ? SILENT : error.message);
 
@@ -50,8 +56,11 @@ function trouble(message) {
 }
 
 async function refresh() {
+  const mine = ++reads;
   try {
-    state = await (await ask('state')).json();
+    const next = await (await ask('state')).json();
+    if (mine < drawn) return true; // A later read came first, and it knows more.
+    [drawn, state] = [mine, next];
   } catch (error) {
     trouble(said(error));
     if (!state) {
@@ -66,6 +75,7 @@ async function refresh() {
     unsent.delete(turn.id);
     if (turn.reply && !turn.not_saved) problems.delete(turn.id); // Another tab may have retried it.
   }
+  for (const message of unsent.values()) message.read = message.lost;
   draw();
   clearTimeout(poll);
   // A turn that another tab or an earlier page began.
@@ -89,14 +99,12 @@ function names() {
 
 async function act(action, body, failed = trouble) {
   try {
-    const response = await ask(action, body);
-    const answer = await response.json();
+    const answer = await (await ask(action, body)).json();
     await refresh();
     return answer;
   } catch (error) {
     await refresh();
-    failed(said(error));
-    return undefined;
+    return void failed(said(error));
   }
 }
 
@@ -105,6 +113,7 @@ async function send(text, { id = crypto.randomUUID(), fail = '', to = conversati
   problems.delete(id);
   if (fail) askedToFail.add(id); else askedToFail.delete(id);
   if (!state?.turns.some((turn) => turn.id === id)) unsent.set(id, { id, text, conversation: to }); // Else it stands.
+  onWay += 1;
   draw();
   $('#turns').lastElementChild?.scrollIntoView({ block: 'nearest' });
   try {
@@ -123,11 +132,12 @@ async function send(text, { id = crypto.randomUUID(), fail = '', to = conversati
   } catch (error) {
     problems.set(id, said(error));
   }
-  await refresh();
+  const read = await refresh();
+  onWay -= 1;
   const message = unsent.get(id); // Still here: the server does not have it, as far as we know.
   if (message) {
-    message.lost = true;
-    announce(`Not stored: ${quote(text)}`);
+    Object.assign(message, { lost: true, read });
+    announce(`${read ? 'Not stored' : 'May not be stored'}: ${quote(text)}`);
   }
   if (state) draw();
   $('#turns').lastElementChild?.scrollIntoView({ block: 'nearest' });
@@ -152,6 +162,12 @@ function draw() {
   $('#notice').textContent = state.notice;
   $('#rule').textContent = state.rule;
   $('#how-many').textContent = state.facts.length;
+  // An open preview shows the fact's words, so it goes when another tab takes the fact away.
+  if (forgetting && !forgetting.done && !forgetting.sent && !known(forgetting.fact)) {
+    trouble(heirOf(forgetting.fact) ? 'That fact has changed meanwhile. Look again.' : 'That fact is not remembered any more.');
+    forgetting = null;
+  }
+  $('#over button').disabled = onWay > 0; // Or a message that waits is stored after all is deleted.
   const step = nextStep();
   $('#conversations').replaceChildren(
     ...[...where].map(([name, label]) => button(label, () => { show(name); draw(); },
@@ -214,18 +230,16 @@ function drawNext(step) {
 function drawTurns(where) {
   const here = state.turns.filter((turn) => turn.conversation === conversation);
   const pending = [...unsent.values()].filter((message) => message.conversation === conversation);
-  if (!here.length && !pending.length) {
-    $('#turns').replaceChildren(el('p', { class: 'empty' }, `${where.get(conversation)} is empty.`));
-    return;
-  }
-  $('#turns').replaceChildren(...here.map((turn) => drawTurn(turn, where)), ...pending.map(drawUnsent));
+  const turns = [...here.map((turn) => drawTurn(turn, where)), ...pending.map(drawUnsent)];
+  $('#turns').replaceChildren(...(turns.length ? turns : [el('p', { class: 'empty' }, `${where.get(conversation)} is empty.`)]));
 }
 
-function drawUnsent({ id, text, conversation: to, lost }) {
+function drawUnsent({ id, text, conversation: to, lost, read }) {
   return el('article', {},
     el('p', { class: 'you' }, text), lost ? el('div', { class: 'wrong-turn' },
-      el('p', {}, `Not stored. ${problems.get(id) ?? ''}`),
-      button('Try again', () => send(text, { id, to }), { 'data-key': `retry-${id}` }))
+      el('p', {}, `${read ? 'Not stored.' : 'It may not be stored.'} ${problems.get(id) ?? ''}`),
+      button('Try again', () => send(text, { id, to }), { 'data-key': `retry-${id}` }),
+      button('Remove', () => { unsent.delete(id); draw(); }, { class: 'quiet', 'data-key': `remove-${id}` }))
       : el('p', { class: 'wait' }, 'Sending…'));
 }
 
@@ -274,25 +288,32 @@ function receipt({ id, sent }, where) {
     sent.length > 2 && el('details', {}, el('summary', { 'data-key': `used-${id}` }, `and ${sent.length - 2} more`), sent.slice(2).map(line)));
 }
 
+const heirOf = (id) => state.facts.find((fact) => fact.before.some((old) => old.id === id));
+const known = (id) => state.facts.some((fact) => fact.id === id);
+const typed = (draft) => draft.text !== draft.was;
+
+// The rule for a draft, here only. It follows its fact to the current one. An unchanged one holds only the
+// fact's words: it takes the new ones, or goes with a forgotten fact. Returns those that have no card.
+function settleDrafts() {
+  const orphaned = ([id, draft]) => !draft.saving && !known(id);
+  for (const [id, draft] of [...drafts].filter(orphaned)) {
+    const heir = heirOf(id), free = heir && !drafts.has(heir.id);
+    if (free || !typed(draft)) drafts.delete(id);
+    if (free) drafts.set(heir.id, { ...draft, ...(!typed(draft) && { text: heir.text, was: heir.text }), moved: true });
+  }
+  return [...drafts].filter(orphaned);
+}
+
 function drawMemory(where, step) {
   if (forgetting) {
     if (!$('#facts .sheet')) $('#facts').replaceChildren(forgetting.done ? drawDone() : drawPreview());
     return;
   }
-  // A draft follows its fact: if that was replaced, to the one that is current now. One that nobody
-  // changed holds only the fact's words, so it takes the new ones, or goes with a forgotten fact.
-  const lost = ([id, one]) => !one.saving && !state.facts.some((fact) => fact.id === id);
-  for (const [id, draft] of [...drafts].filter(lost)) {
-    const heir = state.facts.find((fact) => fact.before.some((old) => old.id === id));
-    const typed = draft.text !== draft.was;
-    if (!typed || (heir && !drafts.has(heir.id))) drafts.delete(id);
-    if (heir && !drafts.has(heir.id)) drafts.set(heir.id, { ...draft, ...(!typed && { text: heir.text, was: heir.text }), moved: true });
-  }
-  const gone = [...drafts].filter(lost);
+  const orphaned = settleDrafts();
   $('#facts').replaceChildren(
-    ...gone.map(([id, draft]) => el('article', { class: 'card' }, correction(id, draft))),
+    ...orphaned.map(([id, draft]) => el('article', { class: 'card' }, correction(id, draft))),
     ...state.facts.map((fact) => drawFact(fact, where, step)),
-    ...(state.facts.length || gone.length ? [] : [el('p', { class: 'empty' }, 'Nothing yet. A fact you state appears here.')]),
+    ...(state.facts.length || orphaned.length ? [] : [el('p', { class: 'empty' }, 'Nothing yet. A fact you state appears here.')]),
   );
 }
 
@@ -319,7 +340,8 @@ function correction(id, draft, fact) {
       if (saved) announce('Corrected.');
     },
   },
-  !fact && el('p', { class: 'note' }, 'The fact you were correcting is not remembered any more. Your text is kept until you cancel.'),
+  !fact && el('p', { class: 'note' }, `The fact you were correcting ${heirOf(id)
+    ? 'was replaced, and the new one has a correction of its own' : 'is not remembered any more'}. Your text is kept until you cancel.`),
   fact && draft.moved && el('p', { class: 'note' }, 'This fact was replaced while you typed. Your correction goes to the new one.'),
   el('label', { for: input.id }, fact ? `What is right, instead of ${quote(fact.text)}` : 'What you typed'), input,
   fact && el('button', { type: 'submit', class: drafts.size === 1 && 'solid' }, 'Save correction'),
@@ -336,9 +358,10 @@ function drawFact(fact, where, step) {
   const card = (...children) => el('article', { class: fresh ? 'card fresh' : 'card' }, ...children);
   if (drafts.has(fact.id)) return card(correction(fact.id, drafts.get(fact.id), fact));
   const correct = () => {
-    drafts.set(fact.id, { key: fact.id, text: fact.text, was: fact.text });
+    const key = crypto.randomUUID(); // Not the fact's id: a draft that moved away may still have that.
+    drafts.set(fact.id, { key, text: fact.text, was: fact.text });
     draw();
-    document.getElementById(`correction-${fact.id}`).select();
+    document.getElementById(`correction-${key}`).select();
   };
   return card(
     el('p', { class: 'fact' }, fact.text),
@@ -367,10 +390,10 @@ async function openPreview(fact) {
 }
 
 function openSheet() {
-  $('#facts').replaceChildren();
+  $('#facts').replaceChildren(); // Or the sheet that is there stays.
   draw();
   view('memory');
-  $('#facts h3').focus({ preventScroll: true });
+  $('#facts h3')?.focus({ preventScroll: true }); // Gone, if the fact was taken away meanwhile.
   $('#memory').scrollTo(0, 0);
   if (window.matchMedia('(max-width: 800px)').matches) window.scrollTo(0, 0);
 }
@@ -378,7 +401,6 @@ function openSheet() {
 function close() {
   const id = forgetting.fact;
   forgetting = null;
-  $('#facts').replaceChildren();
   draw();
   (document.querySelector(`[data-key="forget-${CSS.escape(id)}"]`) || $('#memory-title')).focus();
 }
@@ -386,8 +408,7 @@ function close() {
 const total = (count) => Object.values(count).reduce((sum, n) => sum + n, 0);
 const STORES = [['memory', 'white', 'in memory'], ['checkpoints', 'pink', 'in checkpoints'], ['checkpoint_writes', 'gold', 'in checkpoint writes']];
 const many = (n, one, more = `${one}s`) => `${n} ${n === 1 ? one : more}`;
-const unreached = () => el('p', { class: 'unreached' },
-  'Forgetting does not reach the database’s log or its backups, the files of a search index until MongoDB cleans them, or your screen. With a real model it also could not reach your traces and the model provider.');
+const unreached = () => el('p', { class: 'unreached' }, 'Forgetting does not reach the database’s log or its backups, the files of a search index until MongoDB cleans them, or your screen. With a real model it also could not reach your traces and the model provider.');
 
 // One paper slip for each document. A place whose document no longer holds the words is an outline.
 function counted(count, was = count) {
@@ -402,12 +423,14 @@ function drawPreview() {
   const choose = async (keep) => {
     const buttons = $('#facts').querySelectorAll('button');
     buttons.forEach((b) => { b.disabled = true; });
-    const talks = () => new Set(state.turns.map((turn) => turn.conversation));
+    const talks = () => new Set([...state.turns, ...unsent.values()].map((turn) => turn.conversation));
     const before = talks();
     // Only a question that was really asked, and answered with a fact that now goes, is asked again.
     const asked = state.turns.findLast((turn) => turn.reply && turn.text.endsWith('?')
       && turn.sent.some((one) => preview.facts.includes(one.text)))?.text;
+    forgetting.sent = true; // Its own forget does not close it.
     const answer = await act('forget', { fact: forgetting.fact, keep }, refused);
+    forgetting.sent = false;
     if (!answer) return;
     if (answer.expired) return refused('That preview is not known any more.');
     if (answer.changed) {
@@ -505,24 +528,30 @@ for (const b of document.querySelectorAll('nav button')) b.addEventListener('cli
 $('#trouble button').addEventListener('click', refresh);
 $('#start-over').addEventListener('click', () => {
   const start = $('#start-over');
-  const no = () => { $('#over').replaceChildren(start); start.focus(); };
+  const no = () => { $('#over').replaceChildren(start); start.disabled = onWay > 0; start.focus(); };
   $('#over').replaceChildren(el('span', {}, 'Delete all of this demo’s memory?'),
     button('Delete all', async () => {
-      no();
-      forgetting = null;
-      drafts.clear();
-      unsent.clear();
-      forgot = false;
-      $('#facts').replaceChildren();
-      problems.clear();
-      numbers.clear();
-      show(crypto.randomUUID());
-      await act('start-over', {});
+      document.body.inert = true; // Nothing is typed or sent while it deletes.
+      const failed = await ask('start-over', {}).then(() => '', said);
+      if (failed) { // What was typed stays. The rest is read again: only the answer may have been lost.
+        document.body.inert = false;
+        no();
+        await refresh();
+        return trouble(failed);
+      }
+      leaving = true;
+      sessionStorage.setItem('deleted', 'yes');
+      location.replace(location.pathname); // A page that is loaded again holds no forgotten word.
     }),
     button('Keep it', no, { class: 'quiet' }));
-  $('#over button').focus();
+  $('#over button').disabled = onWay > 0;
+  $('#over button:not(:disabled)').focus();
 });
 window.addEventListener('hashchange', () => { conversation = location.hash.slice(1) || conversation; if (state) draw(); });
 window.addEventListener('focus', refresh);
+// The page alone holds a message that is not stored and a correction that was typed.
+window.addEventListener('beforeunload', (event) => { if (!leaving && (unsent.size || [...drafts.values()].some(typed))) event.preventDefault(); });
 
-refresh();
+await refresh();
+if (sessionStorage.getItem('deleted')) announce('Everything is deleted.');
+sessionStorage.removeItem('deleted');
