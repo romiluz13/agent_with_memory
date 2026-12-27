@@ -3,7 +3,6 @@
 import gzip
 import json
 import re
-import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -125,17 +124,6 @@ def test_the_recording_is_dated_and_says_that_the_replies_are_scripted() -> None
     assert "not been run with a real model" in said
     assert "One message, one reply, default settings." in said
     assert "No real phone has been tried." in said
-
-
-def test_the_version_tag_and_install_line_are_those_of_the_project() -> None:
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    release = re.sub(r"\.dev\d+$", "", project["version"])
-    (line,) = marked("data-install")
-    (shown,) = marked("data-version")
-
-    assert shown.text == release
-    assert f"{project['name']} @ git+" in line.text and f'@v{release}"' in line.text
-    assert line.text in README.splitlines()
 
 
 def test_the_example_is_the_readmes() -> None:

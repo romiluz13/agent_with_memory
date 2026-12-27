@@ -7,9 +7,11 @@
     uv run --no-dev demo                     # in one terminal
     uv run docs/demo/record.py               # in another. It starts the demo over.
 
-It fails if a step does not show what it expects.
+It fails if a step does not show what it expects. It writes the number of documents that hold the
+words into the README, where the alternative text of the recording says it.
 """
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -87,7 +89,15 @@ def button(page: Page, name: str) -> Locator:
     return page.get_by_role("button", name=name, exact=True)
 
 
-def record(page: Page, film: Film) -> None:
+def tell_readme(before: str) -> None:
+    """The one place in words where the number of the recording stands."""
+    readme = HERE.parents[1] / "README.md"
+    text, found = re.subn(r"falls from \d+ to 0", f"falls from {before} to 0", readme.read_text())
+    assert found == 1, f"the README says the number {found} times"
+    readme.write_text(text)
+
+
+def record(page: Page, film: Film) -> str:
     page.goto(URL)
     expect(page.locator("#notice")).to_contain_text("scripted here")
     button(page, "Start over").click()
@@ -143,6 +153,7 @@ def record(page: Page, film: Film) -> None:
     page.wait_for_timeout(700)
     film.caption("Asked again: the agent no longer gets the fact.")
     film.frame(0)
+    return before
 
 
 with sync_playwright() as playwright, tempfile.TemporaryDirectory() as folder:
@@ -151,6 +162,7 @@ with sync_playwright() as playwright, tempfile.TemporaryDirectory() as folder:
     page = chrome.new_page(viewport=SIZE, bypass_csp=True)
     page.set_default_timeout(8000)
     film = Film(page, Path(folder))
-    record(page, film)
+    before = record(page, film)
     film.save()
+    tell_readme(before)
     chrome.close()

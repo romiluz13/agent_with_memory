@@ -459,7 +459,7 @@ def test_a_field_that_a_later_version_adds_is_ignored(chat: Chat, db: Database[D
     assert chat.model.last_request.count("Lives in Parma") == 1
 
 
-# What the README says the export leaves out, apart from the markers and the user's own document.
+# What docs/forgetting.md says the export leaves out, apart from markers and the user's document.
 NOT_EXPORTED = {
     "kind",
     "user",
@@ -473,9 +473,9 @@ NOT_EXPORTED = {
 
 
 def readme_export(chat: Chat) -> Callable[[str], dict[str, Any]]:
-    """The export function of the README, on this test's Memory."""
-    readme = (Path(__file__).parents[1] / "README.md").read_text()
-    [code] = [c for c in re.findall(r"```python\n(.*?)```", readme, re.DOTALL) if "def export" in c]
+    """The export function of docs/forgetting.md, on this test's Memory."""
+    page = (Path(__file__).parents[1] / "docs" / "forgetting.md").read_text()
+    [code] = [c for c in re.findall(r"```python\n(.*?)```", page, re.DOTALL) if "def export" in c]
     names: dict[str, Any] = {"memory": chat.memory}
     exec(code.split("exported =")[0], names)
     return names["export"]  # type: ignore[no-any-return]
@@ -488,7 +488,7 @@ def plain(value: Any) -> Any:
     return [plain(inner) for inner in value] if isinstance(value, list | tuple) else value
 
 
-def test_the_export_in_the_readme_holds_all_that_is_stored_about_a_user(
+def test_the_export_in_the_docs_holds_all_that_is_stored_about_a_user(
     chat: Chat, db: Database[Document]
 ) -> None:
     def broken(message: str, **context: Any) -> list[NewFact]:

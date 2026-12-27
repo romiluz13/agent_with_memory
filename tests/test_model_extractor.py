@@ -432,7 +432,7 @@ def test_the_cases_for_a_real_run_hold_both_kinds_in_several_languages() -> None
     assert any(case.get("replaces") for case in cases)
 
 
-def test_the_readme_states_the_size_of_a_request() -> None:
+def test_the_docs_state_the_size_of_a_request() -> None:
     sizes = {}
     for count in (10, 1000, 10_000):
         model = claude(whole())
@@ -444,9 +444,9 @@ def test_the_readme_states_the_size_of_a_request() -> None:
         sizes[count] = sent
 
     assert sizes[1000] == sizes[10_000], "no more than the newest 1,000 are sent"
-    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    page = (Path(__file__).parents[1] / "docs" / "recall-and-search.md").read_text()
     for count, size in sizes.items():
-        assert f"| {count:,} | {size:,} |" in readme
+        assert f"| {count:,} | {size:,} |" in page
 
 
 class Asked(ScriptedModel):

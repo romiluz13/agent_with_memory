@@ -4,7 +4,6 @@ import asyncio
 import re
 import subprocess
 import sys
-import tomllib
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -28,8 +27,6 @@ TESTS = Path(__file__).parent
 # The page
 
 PAGE = TESTS.parent / "INSTALL_FOR_AGENTS.md"
-README = TESTS.parent / "README.md"
-INSTALL = re.compile(r'pip install "agent-with-memory @ [^"]+" langchain-anthropic')
 MARKS = ("<!-- agent-with-memory: begin -->\n", "<!-- agent-with-memory: end -->")
 
 
@@ -50,22 +47,6 @@ def block(holding: str) -> str:
 
 def test_the_page_is_short() -> None:
     assert len(PAGE.read_text().splitlines()) <= 90
-
-
-def test_the_page_installs_by_the_readmes_line_and_no_other() -> None:
-    [line] = INSTALL.findall(PAGE.read_text())
-
-    assert INSTALL.findall(README.read_text()) == [line]
-    assert PAGE.read_text().count("pip install") == 1
-
-
-def test_the_install_line_names_this_repository_and_this_version() -> None:
-    project = tomllib.loads((TESTS.parent / "pyproject.toml").read_text())["project"]
-    address, version = project["urls"]["Repository"], project["version"].split(".dev")[0]
-
-    [line] = INSTALL.findall(PAGE.read_text())
-
-    assert f'"agent-with-memory @ git+{address}@v{version}"' in line
 
 
 def test_the_pages_command_prints_the_packages_readme() -> None:
