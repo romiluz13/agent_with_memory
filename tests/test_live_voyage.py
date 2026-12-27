@@ -71,6 +71,7 @@ def test_an_old_fact_is_found_by_meaning_with_automated_embedding(name: str) -> 
             client.drop_database(database)
 
 
+@pytest.mark.both_rankings
 def test_the_search_by_meaning_test_runs_on_scripted_vectors(
     client: MongoClient[Document], db: Database[Document]
 ) -> None:
