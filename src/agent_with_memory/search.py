@@ -41,8 +41,8 @@ class Search:
             self._vectors = MadeHere(embeddings)
         self._kinds = {"text", "vector"} if self._vectors else {"text"}
         self._missing = self._kinds  # Until the first look.
-        self._looked = False
-        self._warned = False
+        self._looked = self._warned = False
+        self.error: PyMongoError | None = None  # Of the last search that failed, for `check`.
 
     def create_indexes(self, timeout: float) -> None:
         """Create the indexes that are missing, and wait until all of them answer queries."""
@@ -103,7 +103,8 @@ class Search:
         while pipelines:
             try:
                 return self._run(pipelines, where, limit), _searched(pipelines)
-            except PyMongoError:  # Also a timeout or a lost connection.
+            except PyMongoError as error:  # Also a timeout or a lost connection.
+                self.error = error
                 logger.exception("Search by %s failed", " and ".join(pipelines))
                 # Making the vector may be what failed, so try once more with text alone.
                 if not pipelines.pop("vector", None):

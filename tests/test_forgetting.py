@@ -18,13 +18,14 @@ from conftest import (
     Chat,
     Document,
     Meanings,
+    ScriptedModel,
     approve,
     ask_first,
     extract,
     turn_of,
     weather,
 )
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import START, MessagesState, StateGraph
 from pymongo import MongoClient
@@ -80,6 +81,21 @@ def test_a_forgotten_fact_is_in_no_document_and_the_conversation_goes_on(
     assert "Has a cat" in chat.model.last_request
     chat.say("Bye")
     assert request(chat) == ["Hello", "ok", "And now?", "ok", "Bye"], "what remains, in order, once"
+
+
+def test_after_a_summary_a_forget_leaves_no_text(chat: Chat, db: Database[Document]) -> None:
+    model = ScriptedModel(messages=iter(["THEY SPOKE OF Paris"] * 9))
+    summarizes = SummarizationMiddleware(model, trigger=("messages", 3), keep=("messages", 1))
+    chat.use(replies=["Noted."] * 4, others=[summarizes])
+    for text in ("I live in Paris.", "Hello", "And now?"):
+        chat.say(text)
+    summary = chat.agent.get_state(chat.memory.config("alice", "first")).values["messages"][0]
+    assert "THEY SPOKE OF Paris" in summary.text, "there is no summary, so this shows nothing"
+    assert places_holding("Paris", db) >= EVERYWHERE, "the scan is blind"
+
+    forget(chat.memory)
+
+    assert places_holding("Paris", db) == set()
 
 
 class Meanwhile(AgentMiddleware[Any, Any, Any]):

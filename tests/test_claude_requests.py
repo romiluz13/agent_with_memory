@@ -6,8 +6,10 @@ https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-
 
 import asyncio
 import itertools
+import os
+import signal
 import threading
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -48,8 +50,9 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.types import Command, Send
 from pydantic import SecretStr
 from pymongo.database import Database
+from test_two_messages_at_once import in_another_process
 
-from agent_with_memory import Memory, UserMemoryMiddleware
+from agent_with_memory import Memory, NewFact, UserMemoryMiddleware
 
 THINKING = ("thinking", "redacted_thinking")
 
@@ -691,3 +694,56 @@ def test_after_a_long_turn_all_of_its_questions_and_the_reply_are_sent(
 
     sent = [message.text for message in chat.model.requests[-1]]
     assert sent == ["Book Paris.", "For two.", "Booked.", "Change the hotel."]
+
+
+class KillsAfterTheModel(AgentMiddleware[Any, Any, Any]):
+    """Kills the process when the model has answered, before anything of the answer is stored."""
+
+    def after_model(self, state: Any, runtime: Any) -> None:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+def killed(message: str, **context: Any) -> list[NewFact]:
+    os.kill(os.getpid(), signal.SIGKILL)
+    return []
+
+
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+@pytest.mark.parametrize("moment", ["message stored", "model answered", "reply stored"])
+def test_a_process_killed_in_a_turn_loses_nothing_said_and_nothing_broken_is_sent(
+    chat: Chat, db: Database[Document], moment: str
+) -> None:
+    chat.say("Hello")
+
+    def turn(own: Chat) -> None:
+        def die() -> Iterator[AIMessage]:
+            os.kill(os.getpid(), signal.SIGKILL)
+            yield AIMessage("")
+
+        reply = [thinks("Paris is booked.", "lost")]
+        if moment == "message stored":
+            own.use(replies=die())
+        elif moment == "model answered":
+            own.use(replies=reply, others=[KillsAfterTheModel()])
+        else:
+            own.use(killed, reply)
+        own.say("Book Paris")
+
+    process = in_another_process(turn, db)
+    process.join(30)
+    assert process.exitcode == -signal.SIGKILL
+    said = [event.text for event in chat.memory.events("alice", "first")]
+    stored_reply = ["Paris is booked."] if moment == "reply stored" else []
+    assert said == ["Hello", "ok", "Book Paris", *stored_reply], "as far as it came"
+
+    claude = claude_chat(chat, [thinks("Let me look.", "one", tool="weather"), "Rain."])
+    chat.say("Will it rain?")
+
+    assert claude.check() == 1
+    [*_, request] = claude.sent
+    assert ("Paris is booked." in str(request["messages"])) == bool(stored_reply)
+    assert "lost" not in thinking(request)
+    assert [event.text for event in chat.memory.events("alice", "first")][-2:] == [
+        "Will it rain?",
+        "Rain.",
+    ]

@@ -102,6 +102,7 @@ def test_the_package_exports_what_a_developer_meets_and_nothing_else() -> None:
     for _, module, _ in iter_modules(agent_with_memory.__path__):
         inside = vars(import_module(f"agent_with_memory.{module}")).values()
         errors = {c for c in inside if isinstance(c, type) and issubclass(c, Exception)}
+        errors = {error for error in errors if not error.__name__.startswith("_")}
         classes |= {error for error in errors if error.__module__.startswith("agent_with_memory.")}
 
     assert sorted(agent_with_memory.__all__) == sorted(c.__name__ for c in classes)

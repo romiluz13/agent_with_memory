@@ -29,6 +29,14 @@ from agent_with_memory.thread_keys import RUN, Run, ThreadKeys
 from agent_with_memory.time_limits import patience
 from agent_with_memory.turn import Turn
 
+# The indexes of the collection, but for those of search. `check` looks for them.
+KEYS = (
+    [("user", 1), ("kind", 1), ("current", 1), ("current_since", -1), ("_id", -1)],
+    [("changes.replaced_by", 1)],
+    [("source", 1)],
+    [(field, 1) for field in ("user", "conversation", "role", "time", "began")],
+)
+
 
 class Memory:
     """Everything stored about a user, in one collection of events and facts.
@@ -56,11 +64,8 @@ class Memory:
         Call it once when you deploy, not in every process. Memory works without it, but then recall
         gives only the newest facts, and slows down as the collection grows.
         """
-        newest_first = [("current_since", DESCENDING), ("_id", DESCENDING)]
-        self._collection.create_index(["user", "kind", "current", *newest_first])
-        self._collection.create_index("changes.replaced_by")
-        self._collection.create_index("source")
-        self._collection.create_index(["user", "conversation", "role", "time", "began"])
+        for keys in KEYS:
+            self._collection.create_index(keys)
         self._search.create_indexes(timeout)
 
     def config(self, user: str, conversation: str) -> RunnableConfig:

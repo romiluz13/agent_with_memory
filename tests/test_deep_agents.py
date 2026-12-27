@@ -9,6 +9,7 @@ from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from langchain_core.messages import AIMessage, HumanMessage
 from pymongo.database import Database
+from raw_scan import places_holding
 
 from agent_with_memory import Memory, UserMemoryMiddleware
 
@@ -95,6 +96,29 @@ def test_it_stands_after_deep_agents_summary_and_still_gives_the_facts(
     assert "IN SHORT" in ours.given[-1], "it was summarized before it reached ours"
     assert "Lives in Paris" in request[-1].text and "Where do I eat?" in request[-1].text
     assert [e.text for e in memory.events("alice", "first")][-1] == "Done."
+
+
+def test_with_the_default_backend_the_copies_of_a_summary_go_with_a_forget(
+    memory: Memory, db: Database[Document]
+) -> None:
+    long = "word " * 30_000
+    model = ScriptedModel(messages=iter(["Noted."] * 5 + ["IN SHORT", "Done."]))
+    agent = create_deep_agent(
+        model,
+        middleware=[UserMemoryMiddleware(memory, scripted_extractor)],
+        checkpointer=memory.saver(),
+    )
+    config = memory.config("alice", "first")
+    for said in ("I live in Paris.", long, long, long, long, long):
+        agent.invoke({"messages": [HumanMessage(said)]}, config)
+    files = agent.get_state(config).values["files"]
+    [history] = [str(file) for path, file in files.items() if "conversation_history" in path]
+    assert "I live in Paris." in history, "Deep Agents copied the message that it took out"
+    [fact] = memory.current_facts("alice")
+
+    memory.forget("alice", memory.preview("alice", fact.id), keep=())
+
+    assert places_holding("Paris", db) == set()
 
 
 def test_a_fork_is_refused_because_its_task_is_not_the_users(

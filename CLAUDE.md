@@ -32,6 +32,7 @@ All are in `src/agent_with_memory/`. What a developer uses comes first, and `__i
 - `middleware.py`: `UserMemoryMiddleware`, which with `model_request.py` is the only code that knows the shape of a turn and its requests, but for `asked`, which `saver.py` reads. Its first lines tell how a turn goes. `extract` does the last step again for one message. `Extractor` is the callable it takes.
 - `model_extractor.py`: `ModelExtractor`, the `Extractor` that comes with the package, with the instructions that the model gets. It knows nothing of the database.
 - `documents.py`: what the collection holds, as dataclasses: `Event`, `Fact`, `NewFact`, `Receipt`, `Recalled`.
+- `check.py`: `python -m agent_with_memory.check`, which tells an adopter whether the promises hold on their database, and `check(memory)` behind it. It is not exported from `__init__`, or `python -m` would warn. `places_holding` in it is what the package has to find where a user's text is still stored; `tests/raw_scan.py` is the tests' own, which scans every collection.
 
 What they are made of:
 
@@ -44,7 +45,7 @@ What they are made of:
 - `saver.py`: `ForgettingSaver`, the checkpointer that `memory.saver()` gives. Of messages it knows only their ids, and of a turn only whether it has its reply, which it reads from the middleware's `asked`.
 - `thread_ids.py`: how a thread id names its user and conversation.
 - `time_limits.py`: how long a turn and a forget may wait.
-- `queries.py`: the queries that several of these need. Every query of the package names its user, and a part such as `closed_by` goes into one that does.
+- `queries.py`: the queries that several of these need. Every query of the package names its user, and a part such as `closed_by` goes into one that does. Only `check.py` looks across users: for forgets that were not finished, for users that a killed check left, for threads that lack a key, and whether the application has stored any message.
 
 One collection holds four kinds of document. An event is one message as it was said, in the field `text`, and its id is the LangChain message id. A user's event also holds the id of its reply and the receipt: what recall chose for it. A correction is an event of the user too, made by `correct`: its `conversation` is None, and it has no reply and no receipt. A fact is one statement about a user, in the field `statement`, with the event it came from, whether it is current, and its changes: each time it was replaced or restored. A marker, of the kind "forgotten", is what stays of a deleted event: its id and its user. A user document, of the kind "user", holds the user's thread key, `threads_left` while old threads are not deleted yet, and `leaving` if the whole user is being forgotten.
 
@@ -114,6 +115,11 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - When a fact goes only because its message goes, what it had replaced is current again, unless a fact that stays has overtaken the deleted one. Then it stays replaced, now by that one, so that history, export and forget still reach it. The fact that replaced a forgotten one is otherwise never touched.
 - `answered_by` keeps the id of a forgotten reply. The message is not a failed one, and nobody should send it again. It is left out of the thread, because it may say again what was forgotten.
 - A message with the id of a marker is refused if it is new, and left out of a history that the caller sends. The saver leaves it out of every checkpoint too, because LangGraph stores a run's input before any hook runs.
+- `check` says PASS only for what it saw. A promise whose proof needs another one, such as a second user who gets nothing of the first, is UNKNOWN if that one did not pass. It prints no text and no user of the application, and of an error that is not ours only the type.
+- Only a name that is wholly of the check's own form is one of its users: the prefix, 12 hex digits, `-a` or `-b`. A user of the application may begin the same way.
+- `check` asks each search index alone, so that a hit of one does not hide that the other finds nothing.
+- No way out of the `check` command gives 0 without all its verdicts.
+- A signal to the `check` command ends it between two turns. An exception raised by the signal can arrive inside LangGraph's threads, and then Python never exits.
 - LangGraph calls sync hooks inline on the async path. Hooks that touch MongoDB or the extractor therefore have an async version that runs in a thread.
 
 ## Tests

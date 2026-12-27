@@ -193,7 +193,7 @@ No model is asked: the text is the new fact, and it replaces the one that you na
 
 ## Forget
 
-Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see every reply that may repeat it, and choose which to keep. The database's log and backups keep older copies for a while.
+Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see every reply that may repeat it, and choose which to keep. [Run the check and see](#check-it-on-your-setup). The database's log and backups keep older copies for a while.
 
 ```python
 preview = memory.preview("alice", paris.id)  # changes nothing
@@ -236,10 +236,43 @@ What it cannot reach:
 - Other messages that say the same. If Alice said it twice and only one of the messages gave the fact, the other one stays, and goes to the model again in its own conversation if its reply stays too. `asked` shows it if its reply is on the list, and you can delete it by its id.
 - One checkpoint, if the process of a running turn is killed right after it was written. No one reads it, and the user's next forget deletes it.
 - The database's log, its backups, and the files of a search index until MongoDB cleans them up.
+- Files that other middleware or tools write. Deep Agents copies old messages of a long conversation to its backend. With the default one they go too; with one on disk or in a store you delete them yourself.
 - What has already left: at the model's provider, in your traces and logs, and in the browser.
 - What the caller sends again. A deleted message is recognised by its id: alone it is refused, and in a longer history it is left out. Without its old id it is a new message. The tool calls and results in a history that you send are not recognised either.
 
 It works only with `memory.saver()`, and any other checkpointer is refused. So LangGraph's own server, which brings its own, is not supported. Threads that a plain `MongoDBSaver` stored are not read: those conversations go on from Memory's messages. The saver uses the collections `checkpoints` and `checkpoint_writes`, so have one Memory collection in a database. It needs transactions, which Atlas and the Docker image used here have, and a single MongoDB server without a replica set does not.
+
+## Check it on your setup
+
+The promises above depend on your database, its indexes and your setup. Have one turn of your own agent first, so that there is something to look at. Then give the check the module and name of your `Memory`, or of a function without arguments that makes one:
+
+```bash
+python -m agent_with_memory.check myapp.memory:memory
+```
+
+It imports your module, so whatever that does on import happens. From Python, `check(memory)` from `agent_with_memory.check` prints the same lines and returns the exit code. It leaves signals and logging as they are: after Ctrl-C its users may stay or the process may not exit, and the package logs its errors with their text.
+
+It prints a line for each promise: `PASS`, `FAIL`, or `UNKNOWN` for what it could not find out, such as while an index is still building. It ends with what it did not try and what it cannot see.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | every promise passed |
+| 1 | a promise failed |
+| 2 | the command was called wrongly, your `Memory` could not be loaded, or your code ended the program |
+| 3 | nothing failed, but something is unknown |
+| 130, 143 | stopped by Ctrl-C or `SIGTERM`: the turn that ran was ended and its users removed |
+
+A second Ctrl-C or `SIGTERM` ends the command at once, and its users stay until a later check.
+
+Only the calls to MongoDB have a time limit. Give your embeddings client a timeout, or one that hangs stops the check for good.
+
+It is not only a read:
+
+- It has a few turns of two users of its own, whose names begin with `agent-with-memory-check-`, and writes a few invented messages. It removes them again, also when you interrupt it. Change streams, backups and the oplog see them. Your embeddings object, if you have one, is called a few times.
+- If it is killed, its users stay until a check that runs more than 10 minutes later.
+- It finishes the deletes of users whose `forget` or `forget_user` was cut short, because they have asked for them already.
+- It uses `memory.saver()`, which makes the two checkpoint collections and their indexes if they are not there. It makes no other index.
+- Its turns are not traced to LangSmith, and use a scripted model and extractor: your agent, your model and your extractor are not tried.
 
 ## See and export what is stored
 
@@ -287,9 +320,10 @@ except Exception:  # The model timed out, a tool crashed, ...
 
 The message is stored once, and facts are recalled again for the new attempt. Whatever is left of the failed attempt, such as a tool call without a result, is not sent to the model. The message object got its id in the first call. If you build it again, give it the same id and the same text. If the error came before the message could be stored, only sending it again keeps it. An id that already belongs to something else is refused with a `ValueError`.
 
-Two limits:
+Three limits:
 
 - A call that is cancelled before the model is called may leave its message in the thread. It then goes out with the next message.
+- If the process is killed while the model is called, the message is stored, and may go out together with the next one.
 - If a turn fails, a `HumanMessage` that other middleware added after the last model call, or put in place of the user's own message, may be stored as the user's.
 
 If only saving the facts fails, the user still gets the reply, and the message says so. Try it again on its own:
