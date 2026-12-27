@@ -3,7 +3,7 @@
 ## 1. When not to use it
 Stop and tell the person if one of these is true:
 - The agent runs on LangGraph's own server (`langgraph.json`, `langgraph dev`, LangSmith Deployment).
-- There is no MongoDB 8.0 replica set with Search (Atlas, or the image `mongodb/mongodb-atlas-local`), or Python is older than 3.12.
+- There is no replica set of MongoDB 8.0 or newer with Search (Atlas, or the image `mongodb/mongodb-atlas-local`), or Python is older than 3.12.
 - Nothing tells who the user is, or the app only ever has one conversation.
 - The project is TypeScript, or memory would decide who may do what.
 

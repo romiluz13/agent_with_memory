@@ -20,7 +20,7 @@ git clone https://github.com/romiluz13/agent_with_memory && cd agent_with_memory
 uv run --no-dev demo
 ```
 
-Open the address that it prints. **The replies and what counts as a fact are scripted; storing, recalling, correcting and deleting are real.** The first start downloads MongoDB's image. It is about 640 MB, and 2.1 GB on disk. To remove the demo and its data, stop it, run these commands and delete the folder:
+Open the address that it prints. **The replies and what counts as a fact are scripted; storing, recalling, correcting and deleting are real.** The first start downloads MongoDB's image. It is about 620 MB, and 2.1 GB on disk. To remove the demo and its data, stop it, run these commands and delete the folder:
 
 ```bash
 docker compose -p agent-with-memory-demo down -v

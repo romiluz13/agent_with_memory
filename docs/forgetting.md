@@ -37,7 +37,7 @@ To delete one message, also one that gave no fact, give `preview` its id. Its fa
 
 ## Which replies to keep
 
-A reply may repeat a fact in other words. `preview.replies` lists the replies that the fact or its message could have shaped. It cannot find a reply that came from another message saying the same. You choose which of them stay.
+A reply may repeat a fact in other words. `preview.replies` lists the replies that the fact or its message could have shaped. It does not find a reply that came only from another message saying the same. You choose which of them stay.
 
 `why` says why a reply is on the list:
 
