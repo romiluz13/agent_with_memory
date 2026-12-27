@@ -21,7 +21,7 @@ One statement about a user that was taken from a message, or that the user wrote
 _Avoid_: memory, entry, knowledge
 
 **Current fact**:
-A **Fact** that holds now. Only these are sent to the model.
+A **Fact** that holds now. A new turn is sent only these.
 _Avoid_: active fact, valid fact
 
 **Replaced fact**:

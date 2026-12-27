@@ -99,6 +99,17 @@ def test_after_a_summary_a_forget_leaves_no_text(chat: Chat, db: Database[Docume
     assert places_holding("Paris", db) == set()
 
 
+class AfterTheModel(AgentMiddleware[Any, Any, Any]):
+    """Does something when the model has answered and its reply is not stored yet."""
+
+    def __init__(self, act: Callable[[], object]) -> None:
+        super().__init__()
+        self._act = act
+
+    def after_model(self, state: Any, runtime: Any) -> None:
+        self._act()
+
+
 class Meanwhile(AgentMiddleware[Any, Any, Any]):
     """Does something during one of the model calls of a turn, as another process may."""
 
@@ -215,7 +226,7 @@ def test_nothing_that_is_written_after_a_forget_is_stored(
     # A run first reads the user's key, then what they have forgotten, and then the thread.
     thread_is_read = Before("find", 3, lambda: forget(chat.memory))
     slow = Chat(slowed(db, thread_is_read) if moment == "the message" else chat.memory)
-    others = [Meanwhile(lambda: forget(chat.memory))] if moment == "the reply" else []
+    others = [AfterTheModel(lambda: forget(chat.memory))] if moment == "the reply" else []
     slow.use(extractor, ["Paris, still."], others=others)
 
     if moment == "the facts":

@@ -7,11 +7,16 @@ import json
 from typing import Any
 
 
+def named(name: str, what: str = "user") -> str:
+    """The name, if it is one. MongoDB takes a dictionary for a condition that may fit everyone."""
+    if isinstance(name, str) and name:
+        return name
+    raise ValueError(f"Memory needs a {what}, a non-empty string.")
+
+
 def make_thread_id(user: str, conversation: str) -> str:
     """JSON quotes both names, so no two pairs share an id, whatever characters they contain."""
-    if not all(isinstance(name, str) and name for name in (user, conversation)):
-        raise ValueError("Memory needs a user and a conversation, both non-empty strings.")
-    return json.dumps([user, conversation])
+    return json.dumps([named(user), named(conversation, "conversation")])
 
 
 def owner(thread_id: str | None) -> tuple[str, str]:

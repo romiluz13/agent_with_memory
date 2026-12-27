@@ -68,12 +68,13 @@ The **thread key** is the key under which a user's LangGraph threads are stored.
 - `models.py` holds all that is sent to Anthropic, each number with the page it comes from. It gives the client the address, and no proxy or telemetry from the environment. What Anthropic says of an error is shown on the page and never logged.
 - What was typed to the script is never sent to Claude: each has its own database.
 - Why Claude ended a reply short is kept by the demo, by the message's id, in the collection `stopped`.
-- `tests/test_demo.py` tests it over HTTP. The journeys in a browser are not part of `uv run pytest`.
+- `tests/test_demo.py` tests it over HTTP. Its journeys in a browser are not in the repository.
 
 ## Rules the tests hold
 
 What a test already says by its name is not repeated here: read the names in `tests/`. The words are in `GLOSSARY.md`, and why the design is so in `docs/adr/`.
 
+- Every public method that takes a user refuses what is no non-empty string. MongoDB takes a dictionary for a condition, so `{"$ne": None}` would read everybody.
 - Never build a thread id by hand. The check of its form catches mistakes; it does not prove who made the id.
 - `UserMemoryMiddleware` comes before any middleware that adds a message, or it would take that message for the user's. Deep Agents puts it after its summarization, which is tested.
 - `before_agent` decides which messages are the user's, and their ids are kept for the turn. Never look for "the last HumanMessage" later, because other middleware may have added one.
@@ -115,7 +116,7 @@ What a test already says by its name is not repeated here: read the names in `te
 - `correct` is such a transaction too, so one that meets a forget stores nothing.
 - A turn changes the user document last in its transaction, because if the process dies, the lock on it blocks the user until MongoDB gives up, after a minute. Other calls wait 5 seconds and raise a `TimeoutError`.
 - A forget changes it first, so that messages wait for it. Otherwise each would make a long forget begin again. It has 50 seconds, because MongoDB ends a transaction after 60. The preview reads all events of the user in one query: one for each conversation is too slow for thousands of them.
-- A forget is one transaction that deletes and changes the thread key. The old threads are out of use from then on. They are deleted afterwards, by the forget, or by the user's next turn or forget if it was killed: `threads_left` on the user document says so. The list of threads is made before the key is read, so a newer thread is never deleted. `Memory` tries `clear` once more if it fails, the second time within 50 seconds. If a forget cannot delete them either time it logs a warning, because it has happened.
+- A forget is one transaction that deletes and changes the thread key. The old threads are out of use from then on. They are deleted afterwards, by the forget, or by the user's next turn or forget if it was killed: `threads_left` on the user document says so. The list of threads is made before the key is read, so a newer thread is never deleted. `Forgetting` tries `clear` once more if it fails, the second time within 50 seconds. If a forget cannot delete them either time it logs a warning, because it has happened.
 - `forget_user` is not one transaction, because a long history would never fit in one. It first gives the user document a new key and marks it `leaving`, then deletes in batches, and the user document last. Whoever finds the mark finishes: `begin` gives nobody a key before that. Each batch is a transaction under the key of the mark, so a slow call deletes nothing of a user who is back, not even a message with an old id.
 - The saver looks at the key after every write, and deletes what it wrote if the key has changed. If the process is killed in between, a checkpoint stays that no one reads, until the next forget.
 - The preview is made again inside the transaction of a forget.
@@ -148,6 +149,6 @@ The search indexes are built once and kept between runs. Call `wait_for_search(d
 
 `tests/test_readme.py` runs the Python code of the README, and of each page of `docs/` after it, as written, so keep the blocks runnable from top to bottom. `tests/test_release.py` holds the version, the tag, the install lines and the guide together.
 
-`INSTALL_FOR_AGENTS.md` is what a coding agent follows to add the package to a project. `tests/test_agent_guide.py` runs its Python blocks, tries its known mistakes and holds its length and install line. The sample project, its judge and what agent runs showed are on the branch `agent-runs`.
+`INSTALL_FOR_AGENTS.md` is what a coding agent follows to add the package to a project. `tests/test_agent_guide.py` runs its Python blocks, tries its known mistakes and holds its length. The sample project, its judge and what agent runs showed are on the branch `agent-runs`.
 
 The landing page is `site/`. Its numbers come from `site/run.json` (`uv run python tests/page_recording.py`), and `tests/page/` holds its browser tests (`npm ci && npm test`).

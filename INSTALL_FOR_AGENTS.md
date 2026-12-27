@@ -77,7 +77,7 @@ def test_a_fact_crosses_conversations_and_stays_with_its_user(handle, memory):
 ## 6. Add these lines to the project's AGENTS.md
 Or to its CLAUDE.md, if that is what it has. Fill in `<module>`. If the markers are there already, replace what is between them.
 <!-- agent-with-memory: begin -->
-- `UserMemoryMiddleware` stays first, and only on the agent that talks to the user: what comes before it, or a task given to another agent, is saved as the user's words.
+- `UserMemoryMiddleware` stays before any middleware that adds a message, and after one that retries a model call or a tool. It is only on the agent that talks to the user: an added message, or a task given to another agent, is saved as the user's words.
 - The user in `memory.config` is who your authentication says is signed in, never a name from a message. A request without a user must fail: never `str()` an id that may be missing.
 - Send the agent only the new message: a history that is sent again reaches the model twice.
 - `delete_thread` does not delete a conversation. Deleting is `memory.forget` and `memory.forget_user`.

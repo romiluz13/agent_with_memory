@@ -165,7 +165,7 @@ def prose() -> str:
 
 
 def test_the_readme_is_short() -> None:
-    assert len(README.read_text().split()) <= 1700
+    assert len(README.read_text().split()) <= 1850
 
 
 def test_the_readme_opens_with_the_promise_the_recording_the_demo_and_then_the_install() -> None:
@@ -177,8 +177,8 @@ def test_the_readme_opens_with_the_promise_the_recording_the_demo_and_then_the_i
     )
     assert promise == (
         "Delete removes the fact, the messages it came from and the LangGraph checkpoints that "
-        "held them. You see every reply that may repeat it, and choose which to keep. The "
-        "database's log and backups keep older copies for a while. "
+        "held them. You see the replies that this fact or its message could have shaped, and "
+        "choose which to keep. The database's log and backups keep older copies for a while. "
         "[Run the check and see.](#check-it-on-your-setup)"
     )
     places = [
@@ -207,6 +207,14 @@ def test_the_readme_works_inside_the_wheel_where_a_relative_link_is_dead() -> No
 # What a reader must not have to find out. Each is some words of the sentence that says it.
 MUST_SAY = (
     "in their next one, and to nobody else",
+    "tried on Linux only",
+    "It replaces version 1",
+    "not from PyPI: the name there is not ours",
+    "one `Memory` collection in a database",
+    "a call with an earlier checkpoint raises",
+    "none that rewrites messages already sent",
+    "cut off or refused halfway is stored like a whole one",
+    "finishes deletes that were cut off",
     "too slow or too expensive",
     "no proxy and no other address",
     "No request has been sent to Claude or Voyage AI yet. The requests are checked against "
@@ -236,7 +244,7 @@ MUST_SAY = (
     "browsers",
     "files that other middleware or tools write",
     "only with its default backend",
-    "Other messages that say the same",
+    "Other messages that say the same, the replies to them",
     "`same_text`",
     "A reply you keep may repeat the fact",
     "another preview must list it",

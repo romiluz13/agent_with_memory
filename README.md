@@ -2,7 +2,7 @@
 
 Agent memory your users can see, fix and delete.
 
-Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see every reply that may repeat it, and choose which to keep. The database's log and backups keep older copies for a while. [Run the check and see.](#check-it-on-your-setup)
+Delete removes the fact, the messages it came from and the LangGraph checkpoints that held them. You see the replies that this fact or its message could have shaped, and choose which to keep. The database's log and backups keep older copies for a while. [Run the check and see.](#check-it-on-your-setup)
 
 [See it first](#see-it-first), with one command and no API key, or [add it to your agent](#use-it).
 
@@ -20,7 +20,7 @@ git clone https://github.com/romiluz13/agent_with_memory && cd agent_with_memory
 uv run --no-dev demo
 ```
 
-Open the address that it prints. **The replies and what counts as a fact are scripted; storing, recalling, correcting and deleting are real.** The first start downloads MongoDB's image. It is about 640 MB, and 2.1 GB on disk. To remove everything, stop the demo, run these commands and delete the folder:
+Open the address that it prints. **The replies and what counts as a fact are scripted; storing, recalling, correcting and deleting are real.** The first start downloads MongoDB's image. It is about 640 MB, and 2.1 GB on disk. To remove the demo and its data, stop it, run these commands and delete the folder:
 
 ```bash
 docker compose -p agent-with-memory-demo down -v
@@ -29,14 +29,16 @@ docker image rm mongodb/mongodb-atlas-local:9.0.9
 
 You can also chat with Claude in the demo. Set `ANTHROPIC_API_KEY` and run `uv run --no-dev --group claude demo --claude`. This costs money, and what you type goes to Anthropic. The demo takes no proxy and no other address for Anthropic from your environment. See also [the demo on your own Atlas](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/recall-and-search.md#the-demo-on-your-own-atlas).
 
-This library is for [LangChain](https://docs.langchain.com/oss/python/langchain/agents) agents, and stores in MongoDB. What a user says in one conversation is known in their next one, and to nobody else. When saving or search fails, you can see it.
+This library is for [LangChain](https://docs.langchain.com/oss/python/langchain/agents) agents, and stores in MongoDB. The facts from what a user says in one conversation are known in their next one, and to nobody else. When saving or search fails, you can see it.
+
+It has been tried on Linux only. It replaces version 1, which stays at the tag `v1`; no code or data carries over.
 
 **No request has been sent to Claude or Voyage AI yet. The requests are checked against Anthropic's published rules, at a stand-in server.**
 
 ## When not to use this
 
 - Your agent runs on LangGraph's own server, or keeps another checkpointer.
-- You have no MongoDB replica set with Search. Atlas has one, and so does the `mongodb-atlas-local` image.
+- You have no MongoDB 8.0 or newer that is a replica set with Search. Atlas has one, and so does the `mongodb-atlas-local` image.
 - You use TypeScript, or a Python older than 3.12.
 - Nothing tells you who the user is, or your app only ever has one conversation.
 - Memory would decide who may do what.
@@ -45,11 +47,11 @@ This library is for [LangChain](https://docs.langchain.com/oss/python/langchain/
 
 LangGraph's MongoDBStore keeps the latest value of a key. We need the history of a fact, search by words and meaning together, and deletion with the messages behind it.
 
-LangGraph alone can also remove a message for good. Read the messages that stay, call `delete_thread`, and write them back with `update_state`. This library finds what goes, in all of a user's conversations, and shows it to you first. [Its forget has a price](#forgetting-has-limits). See [what an ordinary delete leaves behind](https://romiluz13.github.io/agent_with_memory/).
+LangGraph alone can also remove a message from all checkpoints. Read the messages that stay, call `delete_thread`, and write them back with `update_state`. This library finds what goes, in all of a user's conversations, and shows it to you first. [Its forget has a price](#forgetting-has-limits). See [what an ordinary delete leaves behind](https://romiluz13.github.io/agent_with_memory/).
 
 ## Use it
 
-Install from this address, not from PyPI. There are [instructions for coding agents](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/INSTALL_FOR_AGENTS.md).
+Install from this address, not from PyPI: the name there is not ours. With uv, write it into `dependencies` by hand, because `uv add` writes the bare name. There are [instructions for coding agents](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/INSTALL_FOR_AGENTS.md).
 
 ```bash
 pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.0.0" langchain-anthropic
@@ -86,9 +88,11 @@ agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config(
 - **Config:** always use `memory.config(user, conversation)`. It is not authentication. Never `str()` a user id that may be missing.
 - **Saver:** only `memory.saver()` works.
 - **Async:** `ainvoke` works, and `Memory` still takes a `MongoClient`.
+- **Database:** have one `Memory` collection in a database. A forget in one also deletes the user's threads of another.
 - **Indexes:** without `create_indexes()`, only the newest facts are recalled.
 - **Other agents:** give an expert agent that a tool calls no memory middleware, because its task is not the user's. Call it with a config from `memory.config`, not with the tool's own.
-- **History:** send only the new message. Show a user their history from `memory.events`, not from the thread. Give instructions with `system_prompt`.
+- **History:** send only the new message. Show a user their history from `memory.events`, not from the thread. Give instructions with `system_prompt`. A conversation has no branches, so there is no "edit my message": a call with an earlier checkpoint raises.
+- **Other middleware:** use none that rewrites messages already sent, such as `ContextEditingMiddleware`. Claude may refuse the request.
 - **Approvals:** answer by the id of what waits, and remove the button after one click. Otherwise a tool may run [twice, or for the wrong turn](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/conversations.md#approvals).
 - **Screen:** there is no screen for your users. Build "see" and "delete" yourself. `delete_thread` does not delete a conversation: it comes back.
 
@@ -122,7 +126,7 @@ memory.forget("alice", preview, keep=())  # or the ids of replies to keep, or "a
 memory.forget_user("alice")  # everything about one user
 ```
 
-If a reply fails, the message is kept. You can send the same message object again. After an error, the message may have its reply already. So look first at `answered_by` in `memory.events`.
+If a reply fails, the message is kept. You can send the same message object again. After an error, the message may have its reply already. So look first at `answered_by` in `memory.events`. A reply that the model cut off or refused halfway is stored like a whole one.
 
 ## Forgetting has limits
 
@@ -133,7 +137,7 @@ If a reply fails, the message is kept. You can send the same message object agai
 - The database's log and backups, and a search index's files until MongoDB cleans them.
 - What already left: model and embedding providers, traces and logs (`LANGSMITH_TRACING` sends every turn), browsers.
 - Files that other middleware or tools write. Deep Agents' old messages go only with its default backend.
-- Other messages that say the same, and `same_text` facts.
+- Other messages that say the same, the replies to them, and `same_text` facts.
 - A reply you keep may repeat the fact. It goes to the model again. To delete it later, another preview must list it, or use `forget_user`.
 - Threads that another checkpointer stored.
 - History that a caller sends again. A deleted message is left out only under its old id. Sent tool calls and results are never recognised.
@@ -171,7 +175,7 @@ After one turn of your agent, on a development database:
 python -m agent_with_memory.check myapp.memory:memory
 ```
 
-It writes and deletes users of its own. It prints `PASS`, `FAIL` or `UNKNOWN` for each promise. Exit code 0 means that all passed. It does not try your agent, model or extractor.
+It writes and deletes users of its own, and finishes deletes that were cut off. It prints `PASS`, `FAIL` or `UNKNOWN` for each promise. Exit code 0 means that all passed. It does not try your agent, model or extractor. [More on the check](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/forgetting.md#check-it-on-your-setup).
 
 ## More
 

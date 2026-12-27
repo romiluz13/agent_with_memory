@@ -1,5 +1,6 @@
 """A user corrects a fact, deletes a message, and sees and takes away what is stored."""
 
+import inspect
 import re
 import time
 from collections.abc import Callable
@@ -296,6 +297,27 @@ def test_a_receipt_shows_a_gap_where_a_fact_is_gone(chat: Chat) -> None:
     gone, kept = chat.memory.recalled("alice", asked.id)
     assert (gone.seen, gone.fact, gone.source) == (before[0].seen, None, None)
     assert kept == before[1]
+
+
+@pytest.mark.parametrize("user", [{"$ne": None}, None, ""], ids=["a condition", "none", "empty"])
+def test_every_method_refuses_a_user_that_is_no_name(chat: Chat, user: Any) -> None:
+    """MongoDB takes a dictionary for a condition, and this one fits every user."""
+    chat.say("I live in Paris.")
+    stored = chat.memory.events("alice", "first"), chat.memory.current_facts("alice")
+    methods = [
+        (name, list(inspect.signature(method).parameters)[2:])
+        for name, method in inspect.getmembers(Memory, inspect.isfunction)
+        if not name.startswith("_") and "user" in inspect.signature(method).parameters
+    ]
+    assert len(methods) == 12
+
+    for name, others in methods:
+        with pytest.raises(ValueError, match="non-empty string"):
+            getattr(chat.memory, name)(user, *("first" for _ in others))
+    with pytest.raises(ValueError, match="non-empty string"):
+        UserMemoryMiddleware(chat.memory, scripted_extractor).extract(user, stored[0][0].id)
+
+    assert stored == (chat.memory.events("alice", "first"), chat.memory.current_facts("alice"))
 
 
 def test_only_the_user_reads_the_receipt_of_their_message(chat: Chat) -> None:

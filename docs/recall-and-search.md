@@ -103,7 +103,7 @@ That is about facts only. The message itself is stored as it was said, also one 
 - An answer that is cut off, malformed, refused or missing stores nothing, and the message is marked. To tell a cut-off one, your model is not streamed here, also if your agent streams.
 - No timeout is added to your model, so set one.
 - Every turn waits for a second model call: `invoke` returns only when your extractor's model has answered too.
-- What is tested: the requests that `langchain-anthropic` would send, and LangChain's own tool calling, both with scripted answers. No other integration is tested.
+- What is tested: the requests that `langchain-anthropic` sends, and LangChain's own tool calling, both with scripted answers. No other integration is tested.
 
 What one extraction sends, with facts of 40 characters, a message of 100 and a previous reply of 2,000 or more:
 
@@ -146,6 +146,6 @@ The middleware builds each request for the model. It sends at most 40 messages o
 
 What it costs: Claude does not see its reasoning from earlier turns, and little is read from the prompt cache across turns. By Anthropic's [documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), the cache is written only at a breakpoint. Automatic caching, and LangChain's `AnthropicPromptCachingMiddleware`, put it on the last block of a request. A turn's first request ends after the facts of that turn, which the next request does not hold there. So across turns only the system prompt and the tools are read from the cache. Within a turn each request extends the one before, so the cache works. None of this was measured.
 
-Your part: keep the system prompt and the tools the same within a turn. Between turns they may change, which only costs the cache. Do not use middleware that rewrites messages which were already sent, such as `ContextEditingMiddleware`. All this was checked on the requests that `langchain-anthropic` would send, not at Claude's API, and no other Claude integration was looked at.
+Your part: keep the system prompt and the tools the same within a turn. Between turns they may change, which only costs the cache. Do not use middleware that rewrites messages which were already sent, such as `ContextEditingMiddleware`. All this was checked on the requests that `langchain-anthropic` sends to a stand-in, not at Claude's API, and no other Claude integration was looked at.
 
 No LangGraph stream mode shows the recalled facts, although a reply may of course repeat one. Callbacks, traces and `astream_events` show what the model is sent, the facts included, and what the extractor is sent and answers. Do not pass those on to a browser as they are.

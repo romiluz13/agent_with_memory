@@ -66,6 +66,12 @@ def lines(printed: str) -> dict[str, tuple[str, str]]:
     return {name: (verdict, detail) for verdict, name, detail in found}
 
 
+@pytest.fixture
+def a_patient_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The verdicts are tested here, not how soon MongoDB's search index follows."""
+    monkeypatch.setattr("agent_with_memory.check.SEARCH_WAIT", 60)
+
+
 def run(memory: Memory, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, str], str]:
     capsys.readouterr()
     code = check(memory)
@@ -85,6 +91,7 @@ def all_documents(db: Database[Document]) -> list[str]:
     return sorted(repr(document) for name in names for document in db[name].find())
 
 
+@pytest.mark.usefixtures("a_patient_check")
 def test_every_promise_passes_on_a_healthy_setup_and_the_check_leaves_no_trace(
     db: Database[Document], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -113,6 +120,7 @@ def test_a_check_called_from_python_leaves_the_apps_search_as_it_was(
     assert vars(memory._search) == before, "the app's object would go on noting its errors"
 
 
+@pytest.mark.usefixtures("a_patient_check")
 @pytest.mark.parametrize("known", [False, True], ids=["found by the check", "known from a turn"])
 def test_where_the_rankings_cannot_be_joined_the_search_line_says_by_words(
     db: Database[Document], fusion_refused: None, capsys: pytest.CaptureFixture[str], known: bool
@@ -454,6 +462,7 @@ def test_the_older_words_are_looked_for_when_replaced_did_not_pass(
     assert (verdicts["replaced"], verdicts["forgotten"]) == ("FAIL", "FAIL"), printed
 
 
+@pytest.mark.usefixtures("a_patient_check")
 @pytest.mark.parametrize("fails", ["once", "for good"])
 def test_one_dropped_connection_leaves_no_user_of_the_check_behind(
     db: Database[Document],
@@ -716,6 +725,7 @@ def test_without_mongodb_it_says_so_in_seconds_and_tries_nothing_else(
 # What it cannot know is UNKNOWN, never PASS.
 
 
+@pytest.mark.usefixtures("a_patient_check")
 def test_a_database_without_anything_of_the_app_is_unknown(
     db: Database[Document], capsys: pytest.CaptureFixture[str]
 ) -> None:

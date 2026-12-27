@@ -26,7 +26,7 @@ from agent_with_memory.forgetting import Forgetting, Forgotten, Preview
 from agent_with_memory.queries import closing, current, facts_by_id, newest, own_event
 from agent_with_memory.saver import ForgettingSaver
 from agent_with_memory.search import Search
-from agent_with_memory.thread_ids import make_thread_id
+from agent_with_memory.thread_ids import make_thread_id, named
 from agent_with_memory.thread_keys import RUN, Run, ThreadKeys
 from agent_with_memory.time_limits import patience
 from agent_with_memory.turn import Turn
@@ -45,9 +45,10 @@ class Memory:
 
     What happens during a turn is not here: `UserMemoryMiddleware` does that, through a `Turn`.
 
-    `embeddings` decides how recall finds old facts. By default it searches for the words of the
-    message. The name of a Voyage AI model, such as "voyage-4", adds search by meaning, with vectors
-    that MongoDB makes. A LangChain embeddings object adds the same, with vectors made here.
+    `embeddings` decides how recall finds facts that were said long ago. By default it searches for
+    the words of the message. The name of a Voyage AI model, such as "voyage-4", adds search by
+    meaning, with vectors that MongoDB makes. A LangChain embeddings object adds the same, with
+    vectors made here.
     """
 
     def __init__(
@@ -99,10 +100,10 @@ class Memory:
         """
         NewFact(text)  # Refuses a text that no fact may have.
         refusal = f"User {user!r} has no current fact {fact_id!r}."
-        named = {**current(user), "_id": fact_id}
+        replaceable = {**current(named(user)), "_id": fact_id}
         # Before anything is stored, also the vector and the user's own document.
         with patience():
-            if not self._collection.find_one(named, {"_id": 1}):
+            if not self._collection.find_one(replaceable, {"_id": 1}):
                 raise ValueError(refusal)
         fact: Document = {"statement": text}
         # Before the transaction, because it can take long.
@@ -118,7 +119,7 @@ class Memory:
         fact |= {"time": now, "current": True, "current_since": now, "changes": []}
 
         def store() -> None:
-            replaced = self._collection.update_one(named, closing(fact["_id"], now))
+            replaced = self._collection.update_one(replaceable, closing(fact["_id"], now))
             if not replaced.matched_count:
                 raise ValueError(refusal)
             self._collection.insert_one(event)
@@ -132,7 +133,7 @@ class Memory:
         """Make a replaced fact current again. The fact that replaced it stays current too."""
         now = datetime.now(UTC)
         result = self._collection.update_one(
-            {"_id": fact_id, "kind": "fact", "user": user, "current": False},
+            {"_id": fact_id, "kind": "fact", "user": named(user), "current": False},
             {
                 "$set": {"current": True, "current_since": now},
                 "$push": {"changes": {"time": now, "replaced_by": None}},
@@ -143,7 +144,7 @@ class Memory:
 
     def current_facts(self, user: str) -> list[Fact]:
         """All the user's current facts, the last stored or restored first."""
-        found = newest(self._collection, current(user), "current_since")
+        found = newest(self._collection, current(named(user)), "current_since")
         return [to_fact(fact) for fact in found]
 
     def fact_history(self, user: str, fact_id: str) -> list[Fact]:
@@ -152,7 +153,7 @@ class Memory:
         Each is listed once, the last said first. A fact that was restored is still listed, because
         its changes tell what happened.
         """
-        users_facts = {"kind": "fact", "user": user}
+        users_facts = {"kind": "fact", "user": named(user)}
         found = self._collection.aggregate(
             [
                 {"$match": {"_id": fact_id, **users_facts}},
@@ -174,12 +175,12 @@ class Memory:
 
     def events(self, user: str, conversation: str | None) -> list[Event]:
         """A conversation as it was said, oldest first. With None, the user's corrections."""
-        said = {"kind": "event", "user": user, "conversation": conversation}
+        said = {"kind": "event", "user": named(user), "conversation": conversation}
         return [to_event(event) for event in self._collection.find(said).sort("time", ASCENDING)]
 
     def conversations(self, user: str) -> list[str]:
         """The names of the user's conversations, the one with the latest message first."""
-        said = {"user": user, "conversation": {"$ne": None}}
+        said = {"user": named(user), "conversation": {"$ne": None}}
         last = {"_id": "$conversation", "time": {"$max": "$time"}}
         found = self._collection.aggregate(
             [{"$match": said}, {"$group": last}, {"$sort": {"time": DESCENDING, "_id": ASCENDING}}]
@@ -191,16 +192,16 @@ class Memory:
 
         Also those of a turn that still runs or waits. See `UserMemoryMiddleware.extract`.
         """
-        failed = {"kind": "event", "user": user, "extraction_failed": True}
+        failed = {"kind": "event", "user": named(user), "extraction_failed": True}
         return [to_event(event) for event in self._collection.find(failed).sort("time", ASCENDING)]
 
     def recalled(self, user: str, message_id: str) -> list[Recalled]:
-        """The memories that were in the request of this message, in their order.
+        """The facts that were in the request of this message, in their order.
 
         A fact that was replaced since is among them, with its text and time as sent. Of several
         messages in one call, only the last holds them. It is also empty if recall never reached it.
         """
-        message = to_event(own_event(self._collection, user, message_id))
+        message = to_event(own_event(self._collection, named(user), message_id))
         sent = message.receipt.facts if message.receipt else ()
         facts = facts_by_id(self._collection, user, [seen.id for seen in sent])
         sources = [fact.source for fact in facts.values()]
@@ -218,7 +219,7 @@ class Memory:
         the message and its facts go. What those replaced is current again, unless a fact that stays
         has overtaken them. The id of a correction does what the id of its fact does.
         """
-        return self._forgetting.preview(user, fact_or_message_id)
+        return self._forgetting.preview(named(user), fact_or_message_id)
 
     def forget(self, user: str, preview: Preview, keep: Ids[str] | Literal["all"]) -> Forgotten:
         """Delete everything that `preview` shows: all at once, or nothing.
@@ -233,7 +234,7 @@ class Memory:
         Raises a `PreviewChangedError` with a new preview, and deletes nothing, if more facts or
         messages would go than were shown.
         """
-        return self._forgetting.forget(user, preview, keep)
+        return self._forgetting.forget(named(user), preview, keep)
 
     def forget_user(self, user: str) -> None:
         """Delete everything stored about a user, their LangGraph threads included.
@@ -241,7 +242,7 @@ class Memory:
         It goes in parts. If it raises or is killed, call it again, or the user's next turn deletes
         the rest before it stores anything.
         """
-        self._forgetting.forget_user(user)
+        self._forgetting.forget_user(named(user))
 
     def _turn(self, config: RunnableConfig) -> Turn:
         """For `UserMemoryMiddleware`: what the turn that runs with this config reads and stores.
@@ -263,7 +264,7 @@ class Memory:
     def _turn_of(self, user: str, message_id: str) -> Turn:
         """For `UserMemoryMiddleware.extract`: the same outside a run, for a stored message."""
         # First: it finishes a killed forget, and the message may go with that.
-        self._keys.begin(user)
+        self._keys.begin(named(user))
         conversation = own_event(self._collection, user, message_id)["conversation"]
         if conversation is None:
             raise ValueError(f"{message_id!r} is a correction, and no extractor reads one.")

@@ -37,7 +37,7 @@ To delete one message, also one that gave no fact, give `preview` its id. Its fa
 
 ## Which replies to keep
 
-A reply may repeat a fact in other words. `preview.replies` lists the replies that may do so. You choose which of them stay.
+A reply may repeat a fact in other words. `preview.replies` lists the replies that the fact or its message could have shaped. It cannot find a reply that came from another message saying the same. You choose which of them stay.
 
 `why` says why a reply is on the list:
 
@@ -129,7 +129,7 @@ If the process is killed or MongoDB is lost between the delete and the removal o
 
 ## The database it needs
 
-`forget` needs `memory.saver()`, and any other checkpointer is refused. So LangGraph's own server, which brings its own, does not work. The saver uses the collections `checkpoints` and `checkpoint_writes`, so keep one Memory collection in a database. It needs transactions. Atlas and the Docker image of this repository have them. A single MongoDB server without a replica set does not.
+`forget` needs `memory.saver()`, and any other checkpointer is refused. So LangGraph's own server, which brings its own, does not work. The saver uses the collections `checkpoints` and `checkpoint_writes`, so keep one Memory collection in a database. With two, a forget in one also deletes the user's threads of the other, and turns there that wait for approval end. It needs transactions. Atlas and the Docker image of this repository have them. A single MongoDB server without a replica set does not.
 
 Memory takes no read or write concern from your connection string. Its transactions, and the delete of old threads, ask for a majority, so a failover does not undo a forget. The saver reads and writes checkpoints as your client is set, its read preference included. With `secondaryPreferred`, the thread it reads may be a moment old. That was not tried.
 
