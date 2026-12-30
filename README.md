@@ -182,3 +182,9 @@ It writes and deletes users of its own, and finishes deletes that were cut off. 
 ## More
 
 [Your own extractor](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/recall-and-search.md#write-your-own-extractor) · [Export](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/forgetting.md#see-and-export-what-is-stored) · [Deep Agents](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/docs/conversations.md#deep-agents-and-other-agents) · [Develop](https://github.com/romiluz13/agent_with_memory/blob/v2.0.0/CLAUDE.md) · MIT license
+
+## Also by me
+
+- [Memongo](https://github.com/romiluz13/Memongo): long-term memory for AI agents in one MongoDB.
+- [Hybrid-Search-RAG](https://github.com/romiluz13/Hybrid-Search-RAG): hybrid search, knowledge bases and agent memory on MongoDB.
+- [jevmory](https://github.com/romiluz13/jevmory): coding-agent memory made of verbatim quotes, plus an audit of your memory file.
