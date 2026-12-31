@@ -30,6 +30,7 @@ The preview also shows these:
 - `current_again`: facts that one of the deleted facts had replaced. They are current again.
 - `same_text`: other current facts that say the same. They stay. Forget them too if you want them gone.
 - `waiting`: conversations in which a turn waits for approval. That turn ends.
+- `similar`: only with [past messages](recall-and-search.md#past-messages) on. Up to ten other messages of the user that search finds for what goes, which may say the same. Search reads at most 1,000 characters of what goes, and finds only messages with a reply from a turn that had past messages on. With search by meaning it can list unrelated ones. `similar_search` says how the search went, so that none found can be told from none searched. Nothing here is deleted by itself: `preview` each one that you want gone.
 
 `forget` deletes the facts, messages and replies all at once, or nothing. The old checkpoints go right after, and from that moment nobody reads them. If more facts or messages would go than the preview showed, nothing is deleted. You get a `PreviewChangedError`, which holds a new preview. A reply that arrived after the preview also goes, unless `keep` is `"all"`.
 
@@ -42,14 +43,14 @@ A reply may repeat a fact in other words. `preview.replies` lists the replies th
 `why` says why a reply is on the list:
 
 - `"answers"`: it answered one of the messages that go.
-- `"sent"`: the fact was sent with its question.
+- `"sent"`: the fact, or a deleted past message, was sent with its question, or the reply was told it.
 - `"later"`: one of the two came before it in its conversation.
 
 `asked` is empty if the question was forgotten earlier. A reply that you keep and that repeats the fact goes to the model again.
 
-With 20 facts or fewer, almost every reply was sent every fact. So the list holds nearly all replies. Offer "keep none" and "keep all" first, and the list to people who want to look.
+A reply keeps what its questions were sent, so it is listed also after the question was forgotten. With 20 facts or fewer, almost every reply was sent every fact. So the list holds nearly all replies. Offer "keep none" and "keep all" first, and the list to people who want to look.
 
-A question whose reply goes stays stored. It is not sent to the model in its conversation any more. If the caller sends the whole history, the question is left out, and sent alone it is refused. So with "keep none" the model loses most of the conversation.
+A question whose reply goes stays stored. It is not sent to the model in its conversation any more, and not recalled as a past message. If the caller sends the whole history, the question is left out, and sent alone it is refused. So with "keep none" the model loses most of the conversation.
 
 You can name a reply that you kept for a later delete only if another preview lists it, or with `forget_user`.
 
@@ -77,9 +78,10 @@ exported = export("bob")  # For JSON: json.dumps(exported, default=str)
 The export leaves out these:
 
 - Anything but the text of a message. Tool calls and their results, pictures, files, thinking and the summaries of other middleware are only in the LangGraph threads. You can read those with `agent.get_state`.
-- The vectors of facts, the thread key in the user's own document, and the markers of deleted messages, which hold only their ids.
-- What Memory needs to order and match turns: `began` and `answers` on messages, `added`, and `current_since` on facts.
-- `ever_sent` on messages: the ids of the facts that any try of the message was sent. The receipt holds those of the last try.
+- The vectors, and `statement` on messages, which is the copy of at most 500 characters that search reads with past messages on.
+- The thread key and the time of the last forget in the user's own document, and the markers of deleted messages, which hold only their ids.
+- What Memory needs to order and match turns: `began` and `answers` on messages, `added`, `extraction_tries`, and `current_since` on facts.
+- `ever_sent` on messages and replies: the ids of the facts and past messages that any try was sent. The receipt holds those of the last try.
 
 ## Forget everything about a user
 
@@ -119,7 +121,7 @@ Forget deletes the documents that your application reads. Copies elsewhere stay.
 - The database's log and its backups, and the files of a search index until MongoDB cleans them.
 - What already left: the model and embedding providers, your traces and logs, and the browser. With `LANGSMITH_TRACING` on, the text of each turn goes to LangSmith, where no forget reaches.
 - Files that other middleware or tools write. Deep Agents copies old messages of a long conversation to its backend. With the default backend they go too. With a backend on disk or in a store, you delete them yourself.
-- Other messages that say the same. Suppose the user said it twice and only one message gave the fact. The other one stays. It goes to the model again in its conversation if its reply stays. `asked` shows it if its reply is on the list, and you can delete it by its id.
+- Other messages that say the same. Suppose the user said it twice and only one message gave the fact. The other one stays. It goes to the model again in its conversation if its reply stays, and with past messages on also in other conversations. `asked` shows it if its reply is on the list, and you can delete it by its id.
 - One checkpoint, if the process of a running turn is killed right after it was written. Nobody reads it, and the user's next forget deletes it.
 - Threads that a plain `MongoDBSaver` or another checkpointer stored. Memory does not read them.
 - What the caller sends again. A deleted message is known by its id. Sent alone it is refused. In a longer history it is left out. Without its old id it is a new message. The tool calls and results in a history that you send are not recognised either.
@@ -162,5 +164,6 @@ It is not only a read:
 - It finishes the deletes of users whose `forget` or `forget_user` was cut short, because they asked for them already.
 - It uses `memory.saver()`, which makes the two checkpoint collections and their indexes if they are not there. It makes no other index.
 - Its turns are not traced to LangSmith. They use a scripted model and extractor, so your agent, model and extractor are not tried.
+- It does not try [past messages](recall-and-search.md#past-messages): not their recall, and not whether a forget reaches a reply that was told one.
 
 Only the calls to MongoDB have a time limit. Give your embeddings client a timeout, or one that hangs stops the check for good.

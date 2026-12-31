@@ -9,7 +9,7 @@ The messages that one user and the agent exchange under one name that the applic
 _Avoid_: session, chat, thread
 
 **Turn**:
-What one call of the agent does with what the user said: it stores it, recalls facts, gets a reply and extracts facts. It is complete when its reply is stored.
+What one call of the agent does with what the user said: it stores it, recalls facts and **Past messages**, gets a reply and extracts facts. It is complete when its reply is stored.
 _Avoid_: run, request, exchange
 
 **Event**:
@@ -19,6 +19,10 @@ _Avoid_: log entry, history item
 **Fact**:
 One statement about a user that was taken from a message, or that the user wrote as a **Correction**.
 _Avoid_: memory, entry, knowledge
+
+**Past message**:
+A message that the user wrote before and that is sent with a new turn, only if the application asked for that.
+_Avoid_: memory, history, old message
 
 **Current fact**:
 A **Fact** that holds now. A new turn is sent only these.
@@ -33,11 +37,11 @@ The user's own words that replace a wrong **Fact**. It belongs to no **Conversat
 _Avoid_: edit, update
 
 **Extractor**:
-What finds the **Facts** in a message of the user. It proposes; the library decides.
+What finds the **Facts** in a message of the user. It proposes; the library decides. It may run after the reply, and a failed run may be tried again.
 _Avoid_: summarizer, memory model
 
 **Receipt**:
-The record of which **Facts** were sent to the model with a message.
+The record of which **Facts** and **Past messages** were sent to the model with a message.
 _Avoid_: trace, log
 
 **Thread**:

@@ -109,8 +109,8 @@ memory.forget("alice", preview, keep=())  # Or the ids of replies to keep, or "a
     <h2 id="use-title">Use it</h2>
     <p>See it first, with no API key, in a clone of the repository (needs Docker and uv):</p>
     <pre><code>uv run --no-dev demo</code></pre>
-    <p>Version <span data-version>2.0.0</span>. It installs from this address only, not from PyPI.</p>
-    <pre><code data-install>pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.0.0" langchain-anthropic</code></pre>
+    <p>Version <span data-version>2.1.0</span>. It installs from this address only, not from PyPI.</p>
+    <pre><code data-install>pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.1.0" langchain-anthropic</code></pre>
     <p>Add one middleware and the checkpointer that comes with it to your agent. <code>create_agent</code> is LangChain’s; <code>client</code>, <code>model</code> and <code>small_model</code> are your MongoClient and your two models.</p>
     <pre><code data-example>from agent_with_memory import Memory, ModelExtractor, UserMemoryMiddleware
 memory = Memory(client["my_app"]["memory"])
