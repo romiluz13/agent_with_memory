@@ -139,8 +139,13 @@ class Turn:
         ]
         return list(turns.values()), len(in_place)
 
-    def recall(self, asked: Sequence[str], history: AbstractSet[str] = frozenset()) -> list[Fact]:
+    def recall(
+        self, asked: Sequence[str], history: AbstractSet[str] = frozenset()
+    ) -> tuple[list[Fact], list[Document]]:
         """Choose what goes with the user's messages `asked`, and store the receipt on the last.
+
+        Gives the facts and the past messages that were chosen. They are not read back from the
+        receipt, because another try of the message may store its own meanwhile.
 
         Of the facts the newest come first, then what only search found for the messages. The newest
         are read from the collection, because the search indexes lag behind it. Past messages are
@@ -184,7 +189,7 @@ class Turn:
         ever = [*chosen, *receipt.get("messages", ())]
         sent = {"$set": {"receipt": receipt}, "$addToSet": {"ever_sent": {"$each": ever}}}
         self._write(lambda: self._collection.update_one(self._message(asked[-1]), sent))
-        return [to_fact(document) for document in chosen.values()]
+        return [to_fact(document) for document in chosen.values()], messages
 
     # At each call of the model or a tool
 

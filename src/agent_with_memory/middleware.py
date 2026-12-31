@@ -203,8 +203,8 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             thread = update["messages"].value
         history = history_of(thread, asked, self._max_history_tokens)
         held = {str(message.id) for message in history}
-        facts = turn.recall(asked, held)
-        self._recalled.setdefault(turn.run, {})[asked[-1]] = facts, turn.past_messages(asked[-1])
+        recalled = turn.recall(asked, held)
+        self._recalled.setdefault(turn.run, {})[asked[-1]] = recalled
         return update
 
     def wrap_model_call(
