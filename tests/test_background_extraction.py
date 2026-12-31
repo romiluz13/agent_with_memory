@@ -366,6 +366,32 @@ def test_extracting_or_correcting_for_a_forgotten_user_stores_nothing(
     assert [name for name in db.list_collection_names() if db[name].count_documents({})] == []
 
 
+def test_facts_of_a_forgotten_message_are_not_sent_to_the_embeddings(
+    db: Database[Document],
+) -> None:
+    embedded: list[str] = []
+
+    class Kept(Meanings):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            embedded.extend(texts)
+            return super().embed_documents(texts)
+
+    memory = Memory(db["memory"], Kept())
+    extractor = Held()
+    chat, middleware = behind(memory, extractor)
+    chat.say("I live in Paris.")
+    assert extractor.entered.wait(30)
+
+    memory.forget_user("alice")
+    extractor.go.set()
+
+    assert middleware.wait(30)
+    assert embedded == []
+    # What the list would hold otherwise.
+    chat.say("I have a zebra.")
+    assert middleware.wait(30) and embedded == ["Has a zebra"]
+
+
 HUNG = """
 import threading
 

@@ -351,6 +351,8 @@ class Turn:
         said earlier and not restored since are replaced. The others stay as they are.
         """
         embedded: list[Document] = [{"statement": fact.text} for fact in facts]
+        # The extractor may have taken long, and what was forgotten goes to no embeddings either.
+        self.refuse_if_forgotten()
         # Before the transaction, because it can take long.
         self._search.add_vectors(embedded)
 
