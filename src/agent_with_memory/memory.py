@@ -328,16 +328,20 @@ class Memory:
             raise ValueError(f"User {user!r} has no message {message_id!r}.")
         return self._new_turn(run)
 
-    def _retries(self, user: str, tries_below: int | None = None) -> Iterator[tuple[Turn, str]]:
+    def _retries(
+        self, user: str, tries_below: int | None = None, before: datetime | None = None
+    ) -> Iterator[tuple[Turn, str]]:
         """For `UserMemoryMiddleware`: the user's failed messages that may be retried, oldest first.
 
         Each with a turn of its own conversation that begins now, and only then is it asked whether
-        the message may be taken. With `tries_below`, those that had fewer automatic retries.
+        the message may be taken. With `tries_below`, those that had fewer automatic retries. With
+        `before`, those of turns that began before then.
         """
         failed = {"kind": "event", "user": named(user), "extraction_failed": True}
         # Messages that were stored before there were retries have no count, and none takes them.
         counted = {"$exists": True} if tries_below is None else {"$lt": tries_below}
-        found = self._collection.find({**failed, "extraction_tries": counted}, {"_id": 1})
+        older = {} if before is None else {"began": {"$lt": before}}
+        found = self._collection.find({**failed, **older, "extraction_tries": counted}, {"_id": 1})
         for message in list(found.sort("time", ASCENDING)):
             # It may be gone since the query.
             with suppress(ValueError):

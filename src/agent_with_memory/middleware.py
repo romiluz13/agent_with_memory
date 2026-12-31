@@ -268,7 +268,8 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             except Exception:
                 logger.exception("No facts were saved from message %s", message_id)
         if completed and self._background:
-            self._background.add(turn.run.user, partial(self._retry, turn.run.user, set(asked)))
+            older = partial(self._retry, turn.run.user, state["began"])
+            self._background.add(turn.run.user, older)
         return {"asked": [], "replies": state["replies"] + 1} if completed else None
 
     def extract(self, user: str, message_id: str) -> None:
@@ -295,10 +296,14 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         still = {event.id for event in self._memory.failed_extractions(user)}
         return [message_id for message_id in failing if message_id in still]
 
-    def _retry(self, user: str, apart_from: set[str]) -> None:
-        """What the background thread does after a turn: the older failed messages once more."""
-        for turn, message_id in self._memory._retries(user, RETRIES):
-            if message_id not in apart_from and turn.count_try(message_id, RETRIES):
+    def _retry(self, user: str, before: datetime) -> None:
+        """What the background thread does after a turn: the older failed messages once more.
+
+        Only of turns that began before that one. A newer message may say that it failed only
+        because its own extraction still waits, and must not spend a try on that.
+        """
+        for turn, message_id in self._memory._retries(user, RETRIES, before):
+            if turn.count_try(message_id, RETRIES):
                 self._extract_quietly(turn, message_id)
 
     def wait(self, timeout: float | None = None) -> bool:

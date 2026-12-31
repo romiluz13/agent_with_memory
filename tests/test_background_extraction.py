@@ -236,6 +236,23 @@ def test_a_message_is_retried_three_times_by_itself_and_by_hand_without_limit(
     assert texts(memory) == ["Lives in Paris"]
 
 
+def test_retries_of_older_turns_leave_a_newer_message_its_own(memory: Memory) -> None:
+    extractor = Flaky()
+    held = Held(extractor)
+    chat, middleware = behind(memory, held)
+    # The first is still read while the others are said, so their work waits behind it.
+    for said in ("Hello", "I live in Paris.", "I live in Rome.", "I live in Oslo.", "I have a cat."):
+        chat.say(said)
+    held.go.set()
+    assert middleware.wait(30)
+    assert "I have a cat." in failed(memory), "the extractor was down"
+
+    extractor.down = False
+    done(chat, middleware, "Hello again")
+
+    assert "Has a cat" in texts(memory)
+
+
 def test_by_default_nothing_is_retried(memory: Memory, chat: Chat) -> None:
     extractor = Flaky()
     chat.use(extractor)
