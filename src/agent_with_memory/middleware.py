@@ -45,7 +45,13 @@ from langgraph.types import Command, Overwrite
 from agent_with_memory.background import Background
 from agent_with_memory.documents import Event, Fact, NewFact
 from agent_with_memory.memory import Memory
-from agent_with_memory.model_request import BEGUN, for_model, history_of, is_reply
+from agent_with_memory.model_request import (
+    BEGUN,
+    for_model,
+    history_of,
+    is_reply,
+    summary_took_the_questions,
+)
 from agent_with_memory.saver import NO_TURN
 from agent_with_memory.thread_keys import Run
 from agent_with_memory.turn import Turn
@@ -373,8 +379,14 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             # The turn was paused and has resumed. What it recalled was never checkpointed.
             recalled = cache[carrier] = turn.recalled(carrier), turn.past_messages(carrier)
 
+        messages = request.messages
+        if summary_took_the_questions(messages, asked, self._max_history_tokens):
+            turn.refuse_if_forgotten()  # Else a question that is gone raises something else.
+            # As text, because nothing else of them is stored.
+            messages = [*map(_message, turn.questions(asked)), *messages[1:]]
+
         messages, digest = for_model(
-            request.messages,
+            messages,
             asked,
             *recalled,
             state.get("prefix_digest"),

@@ -232,6 +232,10 @@ class Turn:
                 "approval did not run. If they still want it, send the message again."
             )
 
+    def questions(self, ids: Sequence[str]) -> list[Event]:
+        """These messages of the user, as they were stored."""
+        return [to_event(self._own_event(id)) for id in ids]
+
     @patience()
     def note_added(self, message_id: str, added: Sequence[str]) -> None:
         """Record which messages in the turn of this one look like the user's and are not."""

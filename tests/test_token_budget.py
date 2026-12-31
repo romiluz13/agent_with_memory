@@ -5,6 +5,7 @@ from collections.abc import Iterable, Sequence
 import pytest
 from conftest import LOOK_UP, Chat, ScriptedModel, scripted_extractor, weather
 from langchain.agents import create_agent
+from langchain.agents.middleware import SummarizationMiddleware
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -128,6 +129,32 @@ def test_the_current_turn_the_system_prompt_and_the_facts_are_never_cut(chat: Ch
     assert "Lives in Paris" in first[-1].text
     assert first[-1].text.endswith(now.text)
     assert [m.text for m in second[-2:]] == ["LET ME LOOK", "TOOL RESULT"]
+
+
+# Two messages are kept: the tool's call and its result. So the question goes into the summary.
+@pytest.mark.parametrize("length", [4000, 40])
+def test_a_summary_that_took_the_question_in_is_cut_and_the_question_stays(
+    chat: Chat, length: int
+) -> None:
+    summarizer = ScriptedModel(messages=iter(["S" * length] * 9))
+    summarizes = SummarizationMiddleware(summarizer, trigger=("messages", 3), keep=("messages", 2))
+    chat.say("I live in Paris.", conversation="before")
+    chat.model = ScriptedModel(messages=iter([LOOK_UP, "Rain."]))
+    middleware = UserMemoryMiddleware(chat.memory, scripted_extractor, max_history_tokens=50)
+    chat.agent = create_agent(
+        chat.model, [weather], middleware=[middleware, summarizes], checkpointer=chat.saver
+    )
+
+    chat.say("Will it rain?")
+
+    assert summarizer.requests, "the question was summarized"
+    last = chat.model.requests[-1]
+    assert [m.type for m in last] == ["human", "ai", "tool"]
+    if length > 200:
+        assert last[0].text.endswith("Will it rain?") and "SSSS" not in chat.model.last_request
+        assert "Lives in Paris" in last[0].text, "what was recalled goes with the question"
+    else:
+        assert "S" * length in last[0].text, "a summary that fits stays"
 
 
 def test_what_was_sent_in_a_turn_stays_the_same_in_its_later_calls(chat: Chat) -> None:
