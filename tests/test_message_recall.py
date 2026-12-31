@@ -515,6 +515,9 @@ def test_one_query_vector_serves_the_search_of_facts_and_of_messages(
             asked.append(text)
             return super().embed_query(text)
 
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            return Meanings().embed_documents(texts)  # Which does not count as a question.
+
     chat = recalling(db, Counted())
     chat.use(replies=["ok"] * 22)
     told(chat, db, *(f"I have a pet{n}." for n in range(21)))
