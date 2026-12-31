@@ -42,12 +42,15 @@ from langgraph.types import Command, Overwrite
 
 from agent_with_memory.documents import Event, Fact, NewFact
 from agent_with_memory.memory import Memory
-from agent_with_memory.model_request import BEGUN, for_model, is_reply
+from agent_with_memory.model_request import BEGUN, for_model, history_of, is_reply
 from agent_with_memory.saver import NO_TURN
 from agent_with_memory.thread_keys import Run
 from agent_with_memory.turn import Turn
 
 logger = logging.getLogger(__name__)
+
+# What one message of a turn carries: the facts, and the past messages.
+type Recalls = tuple[list[Fact], list[dict[str, Any]]]
 
 NOTHING_NEW = (
     "There is no new message. One that failed may have its reply all the same: look at its "
@@ -127,7 +130,7 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         # in a graph that calls the agent twice at once. Never in the state: stream modes show that
         # to the caller, and checkpoints keep it also after an extraction has deleted the fact. So
         # when a turn goes on after a pause, its new run has nothing here until the model is called.
-        self._recalled: WeakKeyDictionary[Run, dict[str, list[Fact]]] = WeakKeyDictionary()
+        self._recalled: WeakKeyDictionary[Run, dict[str, Recalls]] = WeakKeyDictionary()
 
     def before_agent(self, state: TurnState, runtime: Runtime[Any]) -> dict[str, Any]:
         config = get_config()
@@ -169,14 +172,21 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             return {**_read_back(turn, []), "asked": [], "error": refusal}
         asked = [str(message.id) for message in said]
         begun = [_begun(message) for message in said]
-        self._recalled.setdefault(turn.run, {})[asked[-1]] = turn.recall(asked)
-        update = {"asked": asked, "began": turn.run.began}
+        update: dict[str, Any] = {"asked": asked, "began": turn.run.began}
         complete = state.get("asked") == [] and state.get("replies") == turn.count_replies()
         if complete and not came_back:
-            return {"messages": begun, **update}
-        is_new = state.get("asked") is None
-        sent = [*messages[: -len(begun)], *begun] if is_new else begun
-        return {**_read_back(turn, sent), **update}
+            thread = state["messages"]
+            update["messages"] = begun
+        else:
+            is_new = state.get("asked") is None
+            sent = [*messages[: -len(begun)], *begun] if is_new else begun
+            update |= _read_back(turn, sent)
+            thread = update["messages"].value
+        history = history_of(thread, asked, self._max_history_tokens)
+        held = {str(message.id) for message in history}
+        facts = turn.recall(asked, held)
+        self._recalled.setdefault(turn.run, {})[asked[-1]] = facts, turn.past_messages(asked[-1])
+        return update
 
     def wrap_model_call(
         self,
@@ -281,12 +291,12 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         recalled = cache.get(carrier)
         if recalled is None:
             # The turn was paused and has resumed. What it recalled was never checkpointed.
-            recalled = cache[carrier] = turn.recalled(carrier)
+            recalled = cache[carrier] = turn.recalled(carrier), turn.past_messages(carrier)
 
         messages, digest = for_model(
             request.messages,
             asked,
-            recalled,
+            *recalled,
             state.get("prefix_digest"),
             self._max_history_tokens,
         )

@@ -1,6 +1,8 @@
 """What one turn reads and stores. `Memory` makes a `Turn` for `UserMemoryMiddleware`."""
 
+import logging
 from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 
@@ -15,12 +17,19 @@ from agent_with_memory.documents import (
     Event,
     Fact,
     NewFact,
-    Searched,
     to_event,
     to_fact,
 )
-from agent_with_memory.queries import closed_by, closing, current, facts_by_id, newest, own_event
-from agent_with_memory.search import Search
+from agent_with_memory.queries import (
+    closed_by,
+    closing,
+    current,
+    facts_by_id,
+    newest,
+    own_event,
+    recallable,
+)
+from agent_with_memory.search import OVER_FETCH, Query, Search, statement_of
 from agent_with_memory.thread_keys import FORGOTTEN, ForgottenError, Run, ThreadKeys
 from agent_with_memory.time_limits import patience
 
@@ -29,8 +38,15 @@ from agent_with_memory.time_limits import patience
 FACTS = 20
 FOUND = 10
 
+# Of past messages search fetches this many, and this many of them are sent.
+CANDIDATES = 100
+MESSAGES = 5
+
 # What makes two messages with the same id the same message.
 SAID = ("_id", "kind", "user", "conversation", "role", "text")
+
+
+logger = logging.getLogger(__name__)
 
 
 class Turn:
@@ -41,9 +57,15 @@ class Turn:
     """
 
     def __init__(
-        self, collection: Collection[Document], search: Search, keys: ThreadKeys, run: Run
+        self,
+        collection: Collection[Document],
+        search: Search,
+        keys: ThreadKeys,
+        run: Run,
+        recall_messages: bool,
     ) -> None:
         self._collection = collection
+        self._recall_messages = recall_messages
         self._search = search
         self._keys = keys
         self.run = run
@@ -117,21 +139,27 @@ class Turn:
         ]
         return list(turns.values()), len(in_place)
 
-    def recall(self, asked: Sequence[str]) -> list[Fact]:
-        """Choose the facts for the user's messages `asked`, and store the receipt on the last.
+    def recall(self, asked: Sequence[str], history: AbstractSet[str] = frozenset()) -> list[Fact]:
+        """Choose what goes with the user's messages `asked`, and store the receipt on the last.
 
-        The newest come first, then what only search found for the messages. The newest are read
-        from the collection, because the search indexes lag behind it.
+        Of the facts the newest come first, then what only search found for the messages. The newest
+        are read from the collection, because the search indexes lag behind it. Past messages are
+        chosen only with `recall_messages`, and none that the request holds already: `history` are
+        the ids of the messages before this turn that it carries.
         """
         text = "\n".join(self._own_event(id)["text"] for id in asked)
         # One more than are sent, to know whether there is anything to search for.
         latest = newest(self._collection, current(self._user), "current_since", FACTS + 1)
-        found: list[Document] = []
-        searched: Searched = "unused"
+        queries = []
         if len(latest) > FACTS:
-            found, searched = self._search.find(text, current(self._user), FOUND)
+            queries.append(Query(current(self._user), FOUND, FOUND * OVER_FETCH))
         else:
             self._search.look()
+        if self._recall_messages:
+            said = {"kind": "event", "user": self._user}
+            queries.append(Query(said, CANDIDATES, CANDIDATES))
+        results = self._search.find_each(text, *queries) if queries else []
+        found, searched = results[0] if len(latest) > FACTS else ([], "unused")
         newest_places = {d["_id"]: place for place, d in enumerate(latest[:FACTS], 1)}
         found_places = {document["_id"]: place for place, document in enumerate(found, 1)}
         chosen = {document["_id"]: document for document in _choose(latest, found)}
@@ -139,10 +167,22 @@ class Turn:
             {"id": id, "newest": newest_places.get(id), "found": found_places.get(id)}
             for id in chosen
         ]
-        receipt = {"search": searched, "facts": seen}
-        # Raises if one of the facts was forgotten meanwhile, before any model is sent it.
+        receipt: Document = {"search": searched, "facts": seen}
+        messages: list[Document] = []
+        if self._recall_messages:
+            candidates, message_search = results[-1]
+            held = history | set(asked)
+            ids = [c["_id"] for c in candidates if c["_id"] not in held]
+            # One whose fact is sent already says least that is new, so it goes last.
+            known = {fact["source"] for fact in chosen.values()}
+            found_messages = recallable(self._collection, self._user, ids)
+            messages = sorted(found_messages, key=lambda m: m["_id"] in known)[:MESSAGES]
+            receipt["messages"] = [message["_id"] for message in messages]
+            receipt["message_search"] = message_search
+        # Raises if something was forgotten meanwhile, before any model is sent it.
         # The receipt is that of this try. A reply of an earlier one may repeat what that one sent.
-        sent = {"$set": {"receipt": receipt}, "$addToSet": {"ever_sent": {"$each": [*chosen]}}}
+        ever = [*chosen, *receipt.get("messages", ())]
+        sent = {"$set": {"receipt": receipt}, "$addToSet": {"ever_sent": {"$each": ever}}}
         self._write(lambda: self._collection.update_one(self._message(asked[-1]), sent))
         return [to_fact(document) for document in chosen.values()]
 
@@ -164,6 +204,19 @@ class Turn:
         ids = [seen["id"] for seen in self._own_event(message_id)["receipt"]["facts"]]
         facts = facts_by_id(self._collection, self._user, ids)
         return [facts[id] for id in ids if id in facts]
+
+    def past_messages(self, message_id: str) -> list[Document]:
+        """The past messages that recall chose for this message, read back by its receipt.
+
+        Each has the `statement` and the `time` of it. One that was deleted since is not among them.
+        """
+        if not self._recall_messages:
+            return []
+        ids = self._own_event(message_id)["receipt"].get("messages", [])
+        mine = {"_id": {"$in": ids}, "kind": "event", "user": self._user}
+        stored = self._collection.find({**mine, "statement": {"$exists": True}}, {"embedding": 0})
+        messages = {message["_id"]: message for message in stored}
+        return [messages[id] for id in ids if id in messages]
 
     def refuse_if_older(self, began: datetime) -> None:
         """Raise if the user has said something in this conversation after the turn began."""
@@ -195,12 +248,47 @@ class Turn:
         # Two turns at once may answer the same message, and `answered_by` keeps only the last.
         event["answers"] = [*asked]
 
+        statements: list[Document] = []
+
         def store() -> None:
+            mine = {"_id": {"$in": asked}, "kind": "event", "user": self._user}
+            questions = list(self._collection.find(mine, {"text": 1, "ever_sent": 1}))
+            # The reply was told what its questions were, and keeps that if they are forgotten.
+            event["ever_sent"] = sorted({id for q in questions for id in q.get("ever_sent", ())})
             self._store_events([event], began)
-            for message_id in asked:
-                self._update(message_id, {"answered_by": reply.id})
+            statements.clear()  # The transaction may run again.
+            for question in questions:
+                fields: Document = {"answered_by": reply.id}
+                if self._recall_messages and (statement := statement_of(question["text"])):
+                    fields["statement"] = statement
+                    statements.append({"_id": question["_id"], "statement": statement})
+                self._update(question["_id"], fields)
 
         self._write(store)
+        self._add_message_vectors(statements)
+
+    def _add_message_vectors(self, statements: Sequence[Document]) -> None:
+        """Give the stored statements of messages their vectors, if they are made here.
+
+        After the reply is stored, because a slow embeddings object must not lose it.
+        """
+        embedded = [dict(statement) for statement in statements]
+        try:
+            self._search.add_vectors(embedded)
+            if vectors := [one for one in embedded if "embedding" in one]:
+
+                def store() -> None:
+                    for one in vectors:
+                        # Only where it still stands, so that nothing forgotten gets a vector.
+                        same = {**self._message(one["_id"]), "statement": one["statement"]}
+                        update = {"$set": {"embedding": one["embedding"]}}
+                        self._collection.update_one(same, update)
+
+                self._write(store)
+        except Exception as error:
+            # The turn is complete without them. Only the type: the rest may hold the user's words.
+            why = type(error).__name__
+            logger.warning("A message is stored without a vector, found by words only (%s)", why)
 
     def start_extraction(self, message_id: str) -> tuple[str, str | None, list[Fact]]:
         """What an extractor needs for this message of the user.

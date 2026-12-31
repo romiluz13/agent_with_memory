@@ -24,11 +24,14 @@ class Seen:
 class Receipt:
     """What recall chose for one message, in the order it was sent. It holds no text.
 
-    `search` tells "nothing matched" from "search was not available".
+    `search` tells "nothing matched" from "search was not available", and `message_search` does the
+    same for `messages`, the ids of the past messages that were sent.
     """
 
     search: Searched
     facts: tuple[Seen, ...]
+    messages: tuple[str, ...] = ()
+    message_search: Searched = "unused"
 
 
 @dataclass(frozen=True)
@@ -105,7 +108,8 @@ def to_event(document: Document) -> Event:
     if receipt:
         # Field by field, here and below, because a later version may add one.
         facts = tuple(Seen(s["id"], s["newest"], s["found"]) for s in receipt["facts"])
-        receipt = Receipt(receipt["search"], facts)
+        past = tuple(receipt.get("messages", ())), receipt.get("message_search", "unused")
+        receipt = Receipt(receipt["search"], facts, *past)
     return Event(
         id=document["_id"],
         conversation=document["conversation"],

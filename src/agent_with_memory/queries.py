@@ -51,3 +51,40 @@ def own_event(collection: Collection[Document], user: str, event_id: str) -> Doc
     if event is None:
         raise ValueError(f"User {user!r} has no message {event_id!r}.")
     return event
+
+
+def answered(collection: Collection[Document], user: str, messages: Sequence[Document]) -> set[str]:
+    """The ids of those of these messages of the user that a stored reply still answers.
+
+    Each needs `_id`, `conversation` and `answered_by`.
+    """
+    replies = {"kind": "event", "user": user, "role": "assistant"}
+    # By id first. `answered_by` names one reply, and it may be gone although another is left.
+    names = [m["answered_by"] for m in messages if m.get("answered_by")]
+    named = collection.find({**replies, "_id": {"$in": names}}, {"_id": 1})
+    there = {reply["_id"] for reply in named}
+    found = {m["_id"] for m in messages if m.get("answered_by") in there}
+    if lost := [m for m in messages if m.get("answered_by") and m["_id"] not in found]:
+        those = {"$in": [m["_id"] for m in lost]}
+        where = {"$in": [m["conversation"] for m in lost]}
+        others = collection.find(
+            {**replies, "conversation": where, "answers": those}, {"answers": 1}
+        )
+        ids = {m["_id"] for m in lost}
+        found |= ids & {id for reply in others for id in reply["answers"]}
+    return found
+
+
+def recallable(collection: Collection[Document], user: str, ids: Sequence[str]) -> list[Document]:
+    """Those of these messages of the user that may be recalled, in the order of `ids`.
+
+    One has a `statement`, a reply that is still stored, and no fact that is not current. Asked of
+    the collection, because what a search index holds may be out of date.
+    """
+    mine = {"_id": {"$in": ids}, "kind": "event", "user": user, "role": "user"}
+    stored = list(collection.find({**mine, "statement": {"$exists": True}}, {"embedding": 0}))
+    with_reply = answered(collection, user, stored)
+    outdated = {"kind": "fact", "user": user, "source": {"$in": ids}, "current": False}
+    stale = {fact["source"] for fact in collection.find(outdated, {"source": 1})}
+    found = {m["_id"]: m for m in stored if m["_id"] in with_reply - stale}
+    return [found[id] for id in ids if id in found]

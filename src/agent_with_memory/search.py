@@ -1,12 +1,14 @@
-"""Hybrid search over the facts. `Memory` creates its indexes, and a `Turn` searches.
+"""Hybrid search over facts and past messages. `Memory` creates its indexes and searches them.
 
 Text search finds shared words, vector search finds shared meaning, and MongoDB joins the two by
-rank where both are asked. Both indexes read the field "statement", which only facts have. A message
-has its words in "text", so no search index holds them, and no vector is stored for them.
+rank where both are asked. Both indexes read the field "statement". Every fact has one. A message
+has its words in "text", which no search index reads. With `recall_messages`, a message of the user
+that has its reply gets a `statement` too, and a forget takes it away if the reply goes.
 """
 
 import logging
 from time import monotonic, sleep
+from typing import NamedTuple
 
 from langchain_core.embeddings import Embeddings
 from pymongo.collection import Collection
@@ -25,10 +27,25 @@ FILTERS = {"kind": "token", "user": "token", "current": "boolean"}
 
 # A query of more than 1,024 words is refused, and a word has at least one character.
 QUERY_CHARACTERS = 1000
+# How much of a past message is kept in its `statement`.
+STATEMENT_CHARACTERS = 500
 # How many times more to fetch than asked for, because some results turn out to be out of date.
 OVER_FETCH = 5
 # MongoDB's code for a feature it has but does not allow, as the 8.0 image does with `$rankFusion`.
 NOT_ALLOWED = 224
+
+
+class Query(NamedTuple):
+    """One search: what it looks through, and how much of it."""
+
+    where: Document  # It may hold only values, and only fields of `FILTERS`.
+    limit: int  # How many documents it gives at most.
+    candidates: int  # How many it fetches, before those that are out of date are left out.
+
+
+def statement_of(text: str) -> str:
+    """What search reads of a past message, and what is sent of it. Empty for a blank one."""
+    return _both_ends(text.strip(), STATEMENT_CHARACTERS)
 
 
 class Search:
@@ -73,15 +90,20 @@ class Search:
                 self._ready()
 
     def find(self, text: str, where: Document, limit: int) -> tuple[list[Document], Searched]:
-        """The facts that satisfy `where`, those that fit the text best first.
+        """The documents that satisfy `where`, those that fit the text best first."""
+        [result] = self.find_each(text, Query(where, limit, limit * OVER_FETCH))
+        return result
+
+    def find_each(self, text: str, *queries: Query) -> list[tuple[list[Document], Searched]]:
+        """Each of these searches for the text, with one vector and one time limit for them all.
 
         The indexes lag behind the collection, so a fact that was just replaced still looks current
         to them. `where` is therefore matched again, on the documents as they are now.
         """
-        query = _both_ends(text.strip())
+        query = _both_ends(text.strip(), QUERY_CHARACTERS)
         if not query:
             self.look()
-            return [], "unused"
+            return [([], "unused") for _ in queries]
         vector = None
         unready = self._warned and "vector" in self._missing
         unjoinable = not self._joins and "text" in self._kinds - self._missing
@@ -89,13 +111,13 @@ class Search:
         if self._vectors and not (unready or unjoinable):
             vector = self._vectors.query(query)
         with search_patience():
-            return self._try(query, vector, where, limit)
+            return [self._try(query, vector, each) for each in queries]
 
     def _try(
-        self, query: str, vector: Document | None, where: Document, limit: int
+        self, query: str, vector: Document | None, wanted: Query
     ) -> tuple[list[Document], Searched]:
         """By words and by meaning, as far as the indexes are ready, and by words if that fails."""
-        candidates = limit * OVER_FETCH
+        where, limit, candidates = wanted
         ready = self._ready()
         pipelines: dict[str, list[Document]] = {}
         if "text" in ready:
@@ -185,12 +207,15 @@ def _searched(pipelines: dict[str, list[Document]]) -> Searched:
     return "text" if "text" in pipelines else "vector"
 
 
-def _both_ends(text: str) -> str:
-    """The question often follows a pasted text, so a long message is searched by both its ends."""
-    if len(text) <= QUERY_CHARACTERS:
+def _both_ends(text: str, characters: int) -> str:
+    """At most so many characters: of a long text, half from each end.
+
+    The question often follows a pasted text, so a long message is searched by both its ends.
+    """
+    if len(text) <= characters:
         return text
-    half = QUERY_CHARACTERS // 2
-    return f"{text[:half]} {text[-half:]}"
+    half = characters // 2
+    return f"{text[:half]} {text[len(text) - (characters - half - 1) :]}"
 
 
 def _text_index() -> SearchIndexModel:

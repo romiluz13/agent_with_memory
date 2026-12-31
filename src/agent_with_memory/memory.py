@@ -49,10 +49,18 @@ class Memory:
     the words of the message. The name of a Voyage AI model, such as "voyage-4", adds search by
     meaning, with vectors that MongoDB makes. A LangChain embeddings object adds the same, with
     vectors made here.
+
+    With `recall_messages`, a turn is also sent messages that the user wrote before, in any
+    conversation: up to five that search finds, of those that have their reply and whose facts are
+    all current. A forget then has more to reach, see `preview`.
     """
 
     def __init__(
-        self, collection: Collection[dict[str, Any]], embeddings: Embeddings | str | None = None
+        self,
+        collection: Collection[dict[str, Any]],
+        embeddings: Embeddings | str | None = None,
+        *,
+        recall_messages: bool = False,
     ) -> None:
         if isinstance(collection, AsyncCollection):
             # Also in an async app: there the calls run in a thread.
@@ -66,6 +74,7 @@ class Memory:
             in_utc, ReadPreference.PRIMARY, WriteConcern(), ReadConcern()
         )
         self._search = Search(self._collection, embeddings)
+        self._recall_messages = recall_messages
         self._keys = ThreadKeys(self._collection)
         self._forgetting = Forgetting(self._collection, self._keys)
 
@@ -253,7 +262,7 @@ class Memory:
         if isinstance(run, Run) and run.memory == self._collection.full_name:
             # The saver refuses this too, but often only when the model or a tool has run.
             run.refuse_branch()
-            return Turn(self._collection, self._search, self._keys, run)
+            return self._new_turn(run)
         raise ValueError(
             "This agent does not use the saver of its Memory, so nothing could be forgotten. "
             "Create the agent with checkpointer=memory.saver(), also if another graph calls it. If "
@@ -268,5 +277,7 @@ class Memory:
         conversation = own_event(self._collection, user, message_id)["conversation"]
         if conversation is None:
             raise ValueError(f"{message_id!r} is a correction, and no extractor reads one.")
-        run = self._keys.begin_run(make_thread_id(user, conversation))
-        return Turn(self._collection, self._search, self._keys, run)
+        return self._new_turn(self._keys.begin_run(make_thread_id(user, conversation)))
+
+    def _new_turn(self, run: Run) -> Turn:
+        return Turn(self._collection, self._search, self._keys, run, self._recall_messages)
