@@ -309,7 +309,7 @@ def test_every_method_refuses_a_user_that_is_no_name(chat: Chat, user: Any) -> N
         for name, method in inspect.getmembers(Memory, inspect.isfunction)
         if not name.startswith("_") and "user" in inspect.signature(method).parameters
     ]
-    assert len(methods) == 12
+    assert len(methods) == 14
 
     for name, others in methods:
         with pytest.raises(ValueError, match="non-empty string"):
@@ -543,6 +543,9 @@ def test_the_export_in_the_docs_holds_all_that_is_stored_about_a_user(
         kept["id"] = kept.pop("_id")
         if "statement" in kept:
             kept["text"] = kept.pop("statement")
+        if receipt := kept.get("receipt"):
+            # Without recall of messages a receipt stores none of these, as in 2.0.
+            kept["receipt"] = {"messages": [], "message_search": "unused"} | receipt
         assert kept == {field: item[field] for field in kept}
 
 

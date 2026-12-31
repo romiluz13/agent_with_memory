@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 import zlib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence, Set
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -241,8 +241,8 @@ def recall_is_replaced_by(
     def patched(memory: Memory, patch: pytest.MonkeyPatch) -> None:
         recall = Turn.recall
 
-        def broken(turn: Turn, asked: Sequence[str]) -> list[Fact]:
-            chosen = recall(turn, asked)
+        def broken(turn: Turn, asked: Sequence[str], history: Set[str]) -> list[Fact]:
+            chosen = recall(turn, asked, history)
             return [*chosen, *map(to_fact, also(turn))] if also else []
 
         patch.setattr(Turn, "recall", broken)
@@ -289,8 +289,8 @@ def a_second_user_is_sent_what_is_not_shown(memory: Memory, patch: pytest.Monkey
 def the_new_fact_is_not_sent(memory: Memory, patch: pytest.MonkeyPatch) -> None:
     recall = Turn.recall
 
-    def without(turn: Turn, asked: Sequence[str]) -> list[Fact]:
-        return [f for f in recall(turn, asked) if not f.text.startswith("My boat is now")]
+    def without(turn: Turn, asked: Sequence[str], history: Set[str]) -> list[Fact]:
+        return [f for f in recall(turn, asked, history) if not f.text.startswith("My boat is now")]
 
     patch.setattr(Turn, "recall", without)
 
