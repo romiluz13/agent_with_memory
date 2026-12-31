@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 from conftest import (
@@ -467,6 +468,28 @@ def test_forgetting_a_question_keeps_what_its_reply_of_version_2_0_was_told(
     assert {one.reply.id: one.why for one in preview.replies}[reply.id] == "sent"
     chat.memory.forget("alice", preview, keep=())
     assert places_holding("Zanzibar", db) == set()
+
+
+def test_a_reply_from_history_is_listed_also_if_the_clock_of_its_server_was_behind(
+    db: Database[Document],
+) -> None:
+    chat = recalling(db)
+    told(chat, db, SAID)
+    [said, _] = chat.memory.events("alice", "first")
+    chat.use(replies=["Noted.", "As I said: 4471."])
+    chat.say(ASK, conversation="later")
+    chat.say("Thanks.", conversation="later")
+    [_, _, thanks, repeats] = chat.memory.events("alice", "later")
+    assert thanks.receipt is not None and thanks.receipt.messages == (), "it has it from history"
+    for event in (thanks, repeats):  # The server of this turn has a clock that is behind.
+        behind = {"$set": {"time": event.time - timedelta(hours=1)}}
+        db["memory"].update_one({"_id": event.id}, behind)
+
+    preview = chat.memory.preview("alice", said.id)
+
+    assert {one.reply.id: one.why for one in preview.replies}[repeats.id] == "later"
+    chat.memory.forget("alice", preview, keep=())
+    assert places_holding("4471", db) == set()
 
 
 def test_the_preview_lists_similar_messages_and_deletes_none_by_itself(

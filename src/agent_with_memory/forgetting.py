@@ -5,6 +5,7 @@ from collections.abc import Collection as Ids
 from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Literal
 
 from pymongo import ASCENDING, timeout
@@ -158,13 +159,31 @@ class Forgetting:
         # The messages that are one of these, or whose request held one, replies included.
         gone = facts | messages
         told = {id for id, event in events.items() if id in messages or _was_sent(event, gone)}
+        # Those that are told, and the replies to a message that is.
+        holds = {
+            id
+            for id, event in events.items()
+            if id in told or not told.isdisjoint(event.get("answers", ()))
+        }
+        # Since when each conversation has held one, by MongoDB's clock. A correction has no
+        # `began`, and no conversation that a reply is in.
+        since: dict[str | None, datetime] = {}
+        for event in (events[id] for id in holds):
+            if began := event.get("began"):
+                here = event["conversation"]
+                since[here] = min(began, since.get(here, began))
         holding: set[str] = set()  # The conversations that have held one so far.
         replies = []
         for id, event in events.items():
-            # Not by time alone, because the clocks of two servers differ.
-            if id in told or not told.isdisjoint(event.get("answers", ())):
+            if id in holds:
                 holding.add(event["conversation"])
-            if event["role"] == "assistant" and event["conversation"] in holding:
+            if event["role"] != "assistant":
+                continue
+            # By `began`, because the clocks of two servers differ, and by the order in which they
+            # were said, for turns that ran at the same time. Either is enough.
+            first = since.get(event["conversation"])
+            later = first is not None and event.get("began", first) >= first
+            if later or event["conversation"] in holding:
                 replies.append(event)
 
         def why(reply: Document) -> Literal["answers", "sent", "later"]:
