@@ -70,4 +70,4 @@ def test_it_replaces_only_a_current_fact_with_the_same_text(memory: Memory) -> N
     dog, still_cat = memory.current_facts("alice")
     assert (dog.text, still_cat) == ("I have a dog", cat)
     assert dog.id != first_dog.id
-    assert [fact.id for fact in memory.fact_history("alice", dog.id)] == [first_dog.id, dog.id]
+    assert [fact.id for fact in memory.fact_history("alice", dog.id)] == [dog.id, first_dog.id]
