@@ -10,8 +10,9 @@ from pathlib import Path
 from threading import Event
 
 import pytest
-from conftest import Chat, Document, Meanings, ScriptedModel, extract, scripted_extractor
+from conftest import Chat, Document, Meanings, ScriptedModel, extract, scripted_extractor, turn_of
 from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
 from pymongo.database import Database
 from raw_scan import places_holding
 
@@ -251,6 +252,28 @@ def test_retries_of_older_turns_leave_a_newer_message_its_own(memory: Memory) ->
     done(chat, middleware, "Hello again")
 
     assert "Has a cat" in texts(memory)
+
+
+def test_a_retry_from_before_a_forget_counts_nothing_for_the_user_who_is_back(
+    memory: Memory,
+) -> None:
+    """The retry is stopped between its two steps, which no agent can show."""
+    home = HumanMessage("I live in Paris.", id="home")
+    chat = Chat(memory)
+    chat.use(Flaky())
+    chat.say(home)
+    stale = turn_of(memory)
+    assert stale.may_retry("home")
+    memory.forget_user("alice")
+    chat.use(Flaky())
+    chat.say(home)
+
+    assert stale.count_try("home", 3) is False
+
+    [event] = memory.failed_extractions("alice")
+    assert event.id == "home"
+    stored = memory._collection.find_one({"_id": "home"})
+    assert stored is not None and stored["extraction_tries"] == 0
 
 
 def test_by_default_nothing_is_retried(memory: Memory, chat: Chat) -> None:

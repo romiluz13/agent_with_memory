@@ -330,12 +330,26 @@ class Turn:
             and bool(answered(self._collection, self._user, [event]))
         )
 
-    @patience()
     def count_try(self, message_id: str, most: int) -> bool:
-        """Count one automatic retry of the message. False if it has had `most` already."""
+        """Count one automatic retry of the message. False if it is not to be retried.
+
+        Because it has had `most` already, or no longer says that it failed, or something was
+        forgotten since this turn began: the message may be a new one of a user who is back.
+        """
         below = {**self._message(message_id), "extraction_tries": {"$lt": most}}
-        counted = self._collection.update_one(below, {"$inc": {"extraction_tries": 1}})
-        return counted.modified_count == 1
+        below["extraction_failed"] = True
+        counted = 0
+
+        def count() -> None:
+            nonlocal counted
+            counted = self._collection.update_one(
+                below, {"$inc": {"extraction_tries": 1}}
+            ).modified_count
+
+        with suppress(ForgottenError):
+            self._write(count)
+            return counted == 1
+        return False
 
     def set_facts(
         self, message_id: str, facts: Sequence[NewFact], *, only_failed: bool = False
