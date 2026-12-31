@@ -8,16 +8,16 @@ https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-
 
 import hashlib
 import html
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
 
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
     HumanMessage,
     SystemMessage,
-    trim_messages,
+    ToolMessage,
 )
 from langchain_core.messages.utils import count_tokens_approximately
 
@@ -125,23 +125,16 @@ def is_reply(message: AnyMessage) -> bool:
 
 
 def _cut(history: list[AnyMessage]) -> list[AnyMessage]:
-    """At most `HISTORY` messages, from a message of the user on. A leading `SystemMessage` stays.
+    """At most `HISTORY` messages, from where a turn begins. A leading `SystemMessage` stays.
 
-    A tool's result follows its call with no message of the user in between, so none loses its call.
     A summary that `SummarizationMiddleware` put first stays, and counts as one of them.
     """
     summary = history[:1] if history and _is_summary(history[0]) else []
     if summary and len(history) <= HISTORY:
         return history  # The summary is the user's. A reply may follow it, and stays.
     older = history[len(summary) :]
-    kept = trim_messages(
-        older,
-        max_tokens=HISTORY - len(summary),
-        token_counter=len,
-        start_on="human",
-        include_system=True,
-    )
-    rest = cast(list[AnyMessage], kept)
+    first = older[:1] if older and isinstance(older[0], SystemMessage) else []
+    rest = [*first, *_newest(older[len(first) :], HISTORY - len(summary) - len(first), len)]
     said = [m for m in older if isinstance(m, HumanMessage)]
     # A thread that was made again has no marks, and nothing that other middleware added.
     asked = [m for m in said if BEGUN in m.additional_kwargs] or said
@@ -153,7 +146,7 @@ def _cut(history: list[AnyMessage]) -> list[AnyMessage]:
 
 
 def _within(history: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
-    """The newest of the history that fits, from a message of the user on.
+    """The newest turns of the history that fit, each whole.
 
     A summary that fits stays, and counts. A leading `SystemMessage` stays, and does not count.
     """
@@ -164,13 +157,36 @@ def _within(history: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
     summary = older[:1] if _is_summary(older[0]) else []
     if count_tokens_approximately(summary) > max_tokens:
         summary = []
-    kept = trim_messages(
-        older[len(summary) :],
-        max_tokens=max_tokens - count_tokens_approximately(summary),
-        token_counter=count_tokens_approximately,
-        start_on="human",
-    )
-    return [*system, *summary, *cast(list[AnyMessage], kept)]
+    most = max_tokens - count_tokens_approximately(summary)
+    kept = _newest(older[len(summary) :], most, count_tokens_approximately)
+    return [*system, *summary, *kept]
+
+
+def _newest(
+    messages: list[AnyMessage], most: int, count: Callable[[list[AnyMessage]], int]
+) -> list[AnyMessage]:
+    """The longest end of the messages that begins a turn and counts no more than `most`."""
+    for place in range(len(messages)):
+        if _begins_turn(messages, place) and count(messages[place:]) <= most:
+            return messages[place:]
+    return []
+
+
+def _begins_turn(messages: list[AnyMessage], place: int) -> bool:
+    """Whether a turn begins here: with what the user said after a reply, or at the start.
+
+    Never after a call of a tool, so no result loses its call.
+    """
+    message = messages[place]
+    if not isinstance(message, HumanMessage):
+        return False
+    said = (m for m in reversed(messages[:place]) if not isinstance(m, SystemMessage))
+    before = next(said, None)
+    if isinstance(before, ToolMessage):
+        # It may be the reply, or other middleware speaks in the middle of the turn.
+        return BEGUN in message.additional_kwargs
+    # Else two messages of the user that one reply answers, or one added by other middleware.
+    return before is None or (isinstance(before, AIMessage) and not before.tool_calls)
 
 
 def _is_summary(message: AnyMessage) -> bool:

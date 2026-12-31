@@ -114,6 +114,29 @@ def test_no_tool_call_loses_its_result_and_the_history_starts_with_the_user(
     assert sent(limited(chat, limit), *looked_up(0), *looked_up(1)) == kept
 
 
+# 250 tokens hold the second question and the reply, but not the first question too.
+@pytest.mark.parametrize("limit, kept", [(250, []), (320, ["q0", "more", "a0"])])
+def test_two_messages_of_one_turn_are_kept_or_cut_together(
+    chat: Chat, limit: int, kept: list[str]
+) -> None:
+    more = HumanMessage("m" * 396, id="more")
+    assert sent(limited(chat, limit), question(0), more, answer(0)) == kept
+
+
+def test_a_message_that_middleware_added_does_not_begin_a_turn(chat: Chat) -> None:
+    call = {"name": "weather", "args": {}, "id": "call"}
+    history: list[AnyMessage] = [
+        question(0),
+        AIMessage("", tool_calls=[call], id="c"),
+        HumanMessage("Be brief.", id="added"),
+        ToolMessage("Sun.", tool_call_id="call", id="t"),
+        AIMessage("Yes.", id="a"),
+    ]
+
+    # Enough for all but the question.
+    assert sent(limited(chat, 40), *history) == []
+
+
 def test_the_current_turn_the_system_prompt_and_the_facts_are_never_cut(chat: Chat) -> None:
     chat.say("I live in Paris.", conversation="before")
     prompt = "p" * 4000
@@ -155,6 +178,20 @@ def test_a_summary_that_took_the_question_in_is_cut_and_the_question_stays(
         assert "Lives in Paris" in last[0].text, "what was recalled goes with the question"
     else:
         assert "S" * length in last[0].text, "a summary that fits stays"
+
+
+def test_the_limit_of_40_messages_keeps_a_turn_whole_too(chat: Chat) -> None:
+    more = HumanMessage("And?", id="more")
+    history = [HumanMessage("Why?", id="first"), more, AIMessage("So.", id="so")]
+    # 37 more messages, so that 40 end between the two questions.
+    for n in range(18):
+        history += [HumanMessage("Hm?", id=f"h{n}"), AIMessage("Hm.", id=f"m{n}")]
+    history.append(HumanMessage("Well?", id="well"))
+    history.append(AIMessage("Well.", id="good"))
+
+    ids = sent(chat, *history)
+
+    assert ids[0] == "h0", "neither of the two questions"
 
 
 def test_what_was_sent_in_a_turn_stays_the_same_in_its_later_calls(chat: Chat) -> None:
