@@ -57,7 +57,7 @@ Install from this address, not from PyPI: the name there is not ours. `uv add` w
 pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.1.0" langchain-anthropic
 ```
 
-The example needs an Anthropic key and costs a little. Without one, use a LangChain fake chat model and [a small extractor of your own](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#write-your-own-extractor).
+The example needs a paid Anthropic key. Without one, use a LangChain fake chat model that answers with an `AIMessage` and [your own extractor](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#write-your-own-extractor).
 
 Start MongoDB with `docker compose up -d --wait` in the clone, or use your own. `docker compose down -v` removes it and its data.
 
