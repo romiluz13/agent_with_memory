@@ -208,3 +208,39 @@ def test_what_was_sent_in_a_turn_stays_the_same_in_its_later_calls(chat: Chat) -
 def test_a_limit_below_1_is_refused(chat: Chat, limit: int) -> None:
     with pytest.raises(ValueError, match="max_history_tokens"):
         limited(chat, limit)
+
+
+def over_limit(chat: Chat, keep: int, replies: Sequence[AIMessage | str]) -> None:
+    """A limit of 50 tokens, and a summary of 1,000 that keeps only the newest `keep` messages."""
+    summarizer = ScriptedModel(messages=iter(["S" * 4000] * 9))
+    summarizes = SummarizationMiddleware(
+        summarizer, trigger=("messages", 4), keep=("messages", keep)
+    )
+    chat.say("I live in Paris.", conversation="before")
+    chat.model = ScriptedModel(messages=iter(replies))
+    middleware = UserMemoryMiddleware(chat.memory, scripted_extractor, max_history_tokens=50)
+    both: list[AgentMiddleware[Any, Any, Any]] = [middleware, summarizes]
+    chat.agent = create_agent(chat.model, [weather], middleware=both, checkpointer=chat.saver)
+
+
+def test_a_summary_over_the_limit_that_holds_the_turns_tool_calls_stays(chat: Chat) -> None:
+    again = AIMessage("Once more.", tool_calls=[{"name": "weather", "args": {}, "id": "2"}])
+    over_limit(chat, 2, [LOOK_UP, again, "Rain."])
+
+    chat.say("Will it rain?")
+
+    last = chat.model.requests[-1]
+    assert [m.type for m in last] == ["human", "human", "ai", "tool"]
+    assert last[0].text.endswith("Will it rain?") and "Lives in Paris" in last[0].text
+    assert "S" * 4000 in last[1].text, "the first call is in no other place"
+
+
+def test_a_question_that_a_summary_took_alone_of_two_is_still_sent(chat: Chat) -> None:
+    over_limit(chat, 3, [LOOK_UP, "Rain."])
+
+    chat.say([HumanMessage("I am in Oslo."), HumanMessage("Will it rain?")])
+
+    last = chat.model.requests[-1]
+    assert [m.type for m in last] == ["human", "human", "ai", "tool"]
+    assert last[0].text == "I am in Oslo."
+    assert last[1].text.endswith("Will it rain?")

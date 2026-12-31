@@ -50,7 +50,7 @@ from agent_with_memory.model_request import (
     for_model,
     history_of,
     is_reply,
-    summary_took_the_questions,
+    questions_in_a_long_summary,
 )
 from agent_with_memory.saver import NO_TURN
 from agent_with_memory.thread_keys import Run
@@ -103,6 +103,9 @@ class TurnState(AgentState[Any]):
     # because other middleware puts a summary in their place. A thread holds only replies that are
     # stored, and a forget starts new threads. So if as many are stored, they are the same ones.
     replies: NotRequired[Annotated[int, PrivateStateAttr]]
+    # The ids of what the model has answered in this turn. One that is gone at a later call was
+    # taken in by a summary.
+    model_made: NotRequired[Annotated[list[str], PrivateStateAttr]]
     # What `for_model` returned at the last model call of the turn.
     prefix_digest: NotRequired[Annotated[tuple[str, str | None] | None, PrivateStateAttr]]
     # Why the turn could not begin.
@@ -197,7 +200,7 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             return {**_read_back(turn, []), "asked": [], "error": refusal}
         asked = [str(message.id) for message in said]
         begun = [_begun(message) for message in said]
-        update: dict[str, Any] = {"asked": asked, "began": turn.run.began}
+        update: dict[str, Any] = {"asked": asked, "began": turn.run.began, "model_made": []}
         complete = state.get("asked") == [] and state.get("replies") == turn.count_replies()
         if complete and not came_back:
             thread = state["messages"]
@@ -220,6 +223,7 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     ) -> ExtendedModelResponse[Any]:
         request, update, turn = self._prepare(request)
         response = handler(request)
+        _note_made(request, response, update)
         turn.refuse_if_forgotten()  # Before another middleware's hook sends a model the history.
         return ExtendedModelResponse(response, Command(update=update))
 
@@ -230,6 +234,7 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     ) -> ExtendedModelResponse[Any]:
         request, update, turn = await asyncio.to_thread(self._prepare, request)
         response = await handler(request)
+        _note_made(request, response, update)
         await asyncio.to_thread(turn.refuse_if_forgotten)
         return ExtendedModelResponse(response, Command(update=update))
 
@@ -380,10 +385,14 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             recalled = cache[carrier] = turn.recalled(carrier), turn.past_messages(carrier)
 
         messages = request.messages
-        if summary_took_the_questions(messages, asked, self._max_history_tokens):
+        if gone := questions_in_a_long_summary(messages, asked, self._max_history_tokens):
             turn.refuse_if_forgotten()  # Else a question that is gone raises something else.
+            # The summary goes too, unless it alone still holds what the model did in this turn.
+            here = {message.id for message in messages}
+            made = state.get("model_made", [])
+            summary = messages[:1] if any(id not in here for id in made) else []
             # As text, because nothing else of them is stored.
-            messages = [*map(_message, turn.questions(asked)), *messages[1:]]
+            messages = [*map(_message, turn.questions(gone)), *summary, *messages[1:]]
 
         messages, digest = for_model(
             messages,
@@ -394,6 +403,13 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         )
         turn.refuse_if_forgotten()  # Last, so that nothing comes between it and the call.
         return request.override(messages=messages), {"prefix_digest": digest}, turn
+
+
+def _note_made(
+    request: ModelRequest[Any], response: ModelResponse[Any], update: dict[str, Any]
+) -> None:
+    before = cast(TurnState, request.state).get("model_made", [])
+    update["model_made"] = [*before, *(m.id for m in response.result if m.id)]
 
 
 def _read_back(turn: Turn, sent: Sequence[AnyMessage]) -> dict[str, Any]:

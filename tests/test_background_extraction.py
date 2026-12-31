@@ -489,3 +489,24 @@ def test_no_error_of_a_background_extraction_or_a_retry_is_kept(
     gc.collect()
     errors = (o for o in gc.get_objects() if issubclass(type(o), BaseException))
     assert not [error for error in errors if "cannot read" in str(error)]
+
+
+def test_an_extractor_that_raises_more_than_an_exception_does_not_stop_later_work(
+    memory: Memory, caplog: pytest.LogCaptureFixture
+) -> None:
+    def extractor(
+        message: str, *, previous_reply: str | None, current_facts: Sequence[Fact]
+    ) -> Sequence[NewFact]:
+        if "zebra" in message:
+            raise SystemExit(message)
+        return scripted_extractor(
+            message, previous_reply=previous_reply, current_facts=current_facts
+        )
+
+    chat, middleware = behind(memory, extractor)
+    chat.say("I have a zebra.")
+    chat.say("I live in Paris.")
+
+    assert middleware.wait(30), "the thread ended, and the rest was never done"
+    assert texts(memory) == ["Lives in Paris"] and failed(memory) == ["I have a zebra."]
+    assert "SystemExit" in caplog.text and "zebra" not in caplog.text

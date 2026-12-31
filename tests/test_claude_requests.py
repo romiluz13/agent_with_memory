@@ -701,3 +701,22 @@ def test_a_process_killed_in_a_turn_loses_nothing_said_and_nothing_broken_is_sen
         "Will it rain?",
         "Rain.",
     ]
+
+
+def test_thinking_goes_when_a_summary_over_the_limit_took_in_a_call_of_the_turn(
+    chat: Chat,
+) -> None:
+    calls = [thinks("Let me look.", str(n), tool="weather") for n in range(2)]
+    claude = Claude()
+    middleware = UserMemoryMiddleware(chat.memory, scripted_extractor, max_history_tokens=3)
+    model = ScriptedModel(messages=iter([*calls, "Rain."]))
+    others: list[AgentMiddleware[Any, Any, Any]] = [middleware, summarizes(at=4, keep=2), claude]
+    agent = create_agent(model, [weather], middleware=others, checkpointer=chat.saver)
+
+    agent.invoke(
+        {"messages": [HumanMessage("Will it rain?")]}, chat.memory.config("alice", "first")
+    )
+
+    assert thinking(claude.sent[1]), "thinking was sent while nothing had changed"
+    claude.check()
+    assert thinking(claude.sent[2]) == []

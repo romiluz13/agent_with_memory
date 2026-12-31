@@ -81,18 +81,20 @@ def for_model(
     return [*history, *current], (digest, changed_at)
 
 
-def summary_took_the_questions(
+def questions_in_a_long_summary(
     messages: Sequence[AnyMessage], asked: Sequence[str], max_history_tokens: int | None
-) -> bool:
-    """Whether a summary that is over the limit stands first, in place of the turn's questions.
+) -> list[str]:
+    """The turn's questions that only a summary over the limit still holds.
 
-    Then it is history and all that is left of what the user asked, so the questions have to take
-    its place.
+    Such a summary would be cut as history, so they have to be put back.
     """
-    if max_history_tokens is None or any(m.id in asked for m in messages):
-        return False
+    here = {message.id for message in messages}
+    gone = [id for id in asked if id not in here]
+    if max_history_tokens is None or not gone:
+        return []
     summary = messages[0]
-    return _is_summary(summary) and count_tokens_approximately([summary]) > max_history_tokens
+    long = _is_summary(summary) and count_tokens_approximately([summary]) > max_history_tokens
+    return gone if long else []
 
 
 def history_of(

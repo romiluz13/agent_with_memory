@@ -39,7 +39,7 @@ class Background:
             job = queue.get()
             try:
                 job()
-            except Exception as error:
+            except BaseException as error:  # Or the thread ends, and `wait` never returns.
                 # Only the type: the rest may hold the user's words.
                 logger.warning("Work in the background failed (%s)", type(error).__name__)
             finally:
