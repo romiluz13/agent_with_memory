@@ -44,11 +44,11 @@ A reply may repeat a fact in other words. `preview.replies` lists the replies th
 
 - `"answers"`: it answered one of the messages that go.
 - `"sent"`: the fact, or a deleted past message, was sent with its question, or the reply was told it.
-- `"later"`: one of the two came before it in its conversation.
+- `"later"`: one of the two came before it in its conversation, by when the turn began or by when it was said. Turns that ran at the same time are listed by either.
 
 `asked` is empty if the question was forgotten earlier. A reply that you keep and that repeats the fact goes to the model again.
 
-A reply keeps what its questions were sent, so it is listed also after the question was forgotten. With 20 facts or fewer, almost every reply was sent every fact. So the list holds nearly all replies. Offer "keep none" and "keep all" first, and the list to people who want to look.
+A reply keeps what its questions were sent, so it is listed also after the question was forgotten. `forget` gives this to the replies of a question before it deletes the question, also to replies that 2.0 stored. With 20 facts or fewer, almost every reply was sent every fact. So the list holds nearly all replies. Offer "keep none" and "keep all" first, and the list to people who want to look.
 
 A question whose reply goes stays stored. It is not sent to the model in its conversation any more, and not recalled as a past message. If the caller sends the whole history, the question is left out, and sent alone it is refused. So with "keep none" the model loses most of the conversation.
 

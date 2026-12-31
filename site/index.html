@@ -105,6 +105,16 @@ preview.replies  # Replies that may repeat it. You choose which of them stay.
 memory.forget("alice", preview, keep=())  # Or the ids of replies to keep, or "all".</code></pre>
   </section>
 
+  <section class="more" aria-labelledby="more-title">
+    <h2 id="more-title">Off until you turn them on</h2>
+    <ul>
+      <li><a href="https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#past-messages">Recall of past messages</a>, with <code>recall_messages=True</code>: a turn is also sent what the user wrote before. Forgetting is weaker with it: words said twice, a password or a pasted instruction can reach another conversation.</li>
+      <li><a href="https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#what-the-model-is-sent">A limit on history by size</a>, with <code>max_history_tokens</code>: it goes by an approximate count, not your model provider’s.</li>
+      <li><a href="https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#extract-in-the-background">Facts saved in the background</a>, with <code>background_extractors</code>: a fact may miss the next turn, and queued work is lost with the process. Not for serverless.</li>
+      <li><a href="https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#without-a-model">Facts without a model</a>, with <code>RememberExtractor()</code>: it saves only what follows “remember that” or “remember:” at the start of a message, in English.</li>
+    </ul>
+  </section>
+
   <section class="use" id="use" aria-labelledby="use-title">
     <h2 id="use-title">Use it</h2>
     <p>See it first, with no API key, in a clone of the repository (needs Docker and uv):</p>

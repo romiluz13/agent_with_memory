@@ -43,7 +43,7 @@ It has been tried on Linux only. It replaces version 1 (tag `v1`); no code or da
 - Nothing tells you who the user is, or your app only ever has one conversation.
 - Memory would decide who may do what.
 - A second model call for each message is too slow or too expensive, and [`RememberExtractor`](#what-is-saved) saves too little.
-- Your app is far from its database. A turn sends MongoDB about 48 commands, and 60 with one tool call, about 30 ms on one computer without the model.
+- Your app is far from its database. A turn sends MongoDB about 49 commands, and 61 with one tool call, about 30 ms on one computer without the model.
 
 LangGraph's MongoDBStore keeps the latest value of a key. We need the history of a fact, search by words and meaning together, and deletion with the messages behind it.
 

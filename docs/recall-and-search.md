@@ -34,7 +34,7 @@ An embeddings object gives a vector only to facts that are stored from then on. 
 
 Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It searches by words from 8.0. It searches by words and meaning together where `$rankFusion` is allowed. Where it is refused, facts are found by words only until your app starts again, and the log says so once. This was tried on the images 8.0.40, which refuses it, and 9.0.9, not on Atlas. It creates two search indexes at most. A free Atlas cluster allows three, and 100 operations a second for all your users together.
 
-A turn sends MongoDB about 48 commands, 60 with one tool call, and about 8 more with past messages on. Most of them go one after another. So keep your app in the region of your cluster.
+A turn sends MongoDB about 49 commands, 61 with one tool call, and about 5 more with past messages on. Most of them go one after another. So keep your app in the region of your cluster.
 
 ## Past messages
 
@@ -205,10 +205,10 @@ If yours calls a model, tag that call `nostream` (`model.invoke(request, {"tags"
 The middleware builds each request for the model. It sends at most 40 messages of the history before the current turn, and earlier turns without their thinking. Newer Claude models refuse a request if anything before their earlier thinking has changed, and memory changes things on purpose.
 
 - Earlier turns are sent without their thinking. The current turn keeps its own, unchanged, through tool calls and through a pause for approval.
-- At most 40 messages of the history go before the current turn, beginning with one of the user's. A summary by `SummarizationMiddleware` stays. The current turn is always whole, so limit the length of a tool loop yourself.
+- At most 40 messages of the history go before the current turn. The history begins where a turn begins, so the messages and tool results of one turn stay or go together. A summary by `SummarizationMiddleware` stays. The current turn is always whole, so limit the length of a tool loop yourself.
 - `UserMemoryMiddleware(..., max_history_tokens=4000)` also limits those messages by size. It counts them with LangChain's `count_tokens_approximately`, without their thinking, so it is an estimate and not your provider's count. The oldest go first, whole turns at a time, so a tool call never loses its result. A last turn that is longer than the limit goes whole, and so does a summary that is longer. The system prompt, the tools, the recalled facts and past messages, and the current turn are not counted and never cut. A value below 1 is refused.
 - After a turn of more than 40 messages, the next request holds of it what the user said and the final reply, without the tool calls between.
-- Something that stood before the current turn's thinking may change in the middle of the turn. A summary may be made, or a fact that was sent may be deleted during a pause. Then the thinking from before the change is left out. What Claude thinks after it is sent. If such a summary takes in the user's own message, the facts are not sent for the rest of that turn.
+- Something that stood before the current turn's thinking may change in the middle of the turn. A summary may be made, or a fact that was sent may be deleted during a pause. Then the thinking from before the change is left out. What Claude thinks after it is sent. If such a summary takes in the user's own message, the facts are not sent for the rest of that turn. With `max_history_tokens` set and the summary longer than it, the user's messages of the turn take its place instead, with the facts. They go as stored text, so without pictures or files.
 
 What it costs: Claude does not see its reasoning from earlier turns, and little is read from the prompt cache across turns. By Anthropic's [documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), the cache is written only at a breakpoint. Automatic caching, and LangChain's `AnthropicPromptCachingMiddleware`, put it on the last block of a request. A turn's first request ends after the facts of that turn, which the next request does not hold there. So across turns only the system prompt and the tools are read from the cache. Within a turn each request extends the one before, so the cache works. None of this was measured.
 

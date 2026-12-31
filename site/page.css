@@ -97,7 +97,9 @@ fieldset :focus + span { outline: 3px solid var(--ink); outline-offset: 4px; }
 .ours .sheet:not(.front) :is(.kind, .found) { visibility: hidden; }
 .ours .sheet:not(.front) .found { background: transparent; color: transparent; }
 
-.forgotten-scene, .use { padding-block: 56px 0; }
+.forgotten-scene, .more, .use { padding-block: 56px 0; }
+.more ul { max-width: 40em; padding-left: 1.2em; }
+.more li + li { margin-top: 10px; }
 .forgotten-scene > p { max-width: 40em; margin-bottom: 16px; }
 .use p { max-width: 40em; margin-top: 16px; }
 pre { margin-top: 8px; padding: 14px 16px; background: var(--white); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }

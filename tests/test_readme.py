@@ -232,7 +232,7 @@ MUST_SAY = (
     "`PIIMiddleware` does not clean what memory stores",
     "`delete_thread` does not delete a conversation",
     'Build "see" and "delete" yourself',
-    "about 48 commands, and 60 with one tool call",
+    "about 49 commands, and 61 with one tool call",
     "3 such queries a minute",
     "on 8.0 the index never became ready",
     "installation/quick-start/",
