@@ -448,6 +448,27 @@ def test_a_reply_keeps_what_its_question_was_sent_also_with_recall_off(
     assert listed[reply.id] == "sent"
 
 
+def test_forgetting_a_question_keeps_what_its_reply_of_version_2_0_was_told(
+    db: Database[Document],
+) -> None:
+    chat = Chat(Memory(db["memory"]))
+    chat.say(HOME)
+    chat.use(replies=["You live in Zanzibar."])
+    chat.say(WHERE, conversation="later")
+    # As 2.0 stored a reply: it does not say itself what its question was sent.
+    db["memory"].update_many({"role": "assistant"}, {"$unset": {"ever_sent": ""}})
+    [question, reply] = chat.memory.events("alice", "later")
+    [fact] = chat.memory.current_facts("alice")
+    chat.memory.forget("alice", chat.memory.preview("alice", question.id), keep=[reply.id])
+    assert places_holding("Zanzibar", db) >= {"memory.text"}, "the reply was kept"
+
+    preview = chat.memory.preview("alice", fact.id)
+
+    assert {one.reply.id: one.why for one in preview.replies}[reply.id] == "sent"
+    chat.memory.forget("alice", preview, keep=())
+    assert places_holding("Zanzibar", db) == set()
+
+
 def test_the_preview_lists_similar_messages_and_deletes_none_by_itself(
     db: Database[Document],
 ) -> None:

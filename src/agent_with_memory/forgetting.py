@@ -221,6 +221,7 @@ class Forgetting:
                 {**mine, "_id": old["_id"]}, {"$set": {last: heir}} if heir else again
             )
         self._collection.delete_many({**mine, "kind": "fact", "_id": {"$in": [*facts]}})
+        self._pass_on_what_was_sent(user, [*messages])
         # Only a marker stays, so that nobody can store the message again by sending it again.
         marker = {"_id": "$_id", "kind": "forgotten", "user": "$user"}
         self._collection.update_many(
@@ -231,6 +232,19 @@ class Forgetting:
         self._unset_statements(user, [*asked - messages])
         self._keys.change(user)
         return Forgotten(tuple(facts), tuple(messages), tuple(replies), tuple(kept))
+
+    def _pass_on_what_was_sent(self, user: str, questions: list[str]) -> None:
+        """Give the replies of these messages what they were sent, before the messages go.
+
+        A reply that 2.0 stored does not say it itself, and a kept one may repeat it.
+        """
+        asked = {"kind": "event", "user": user, "_id": {"$in": questions}}
+        for question in self._find({**asked, "ever_sent": {"$ne": []}}):
+            replies = {"kind": "event", "user": user, "role": "assistant"}
+            sent = {"$each": question.get("ever_sent", [])}
+            self._collection.update_many(
+                {**replies, "answers": question["_id"]}, {"$addToSet": {"ever_sent": sent}}
+            )
 
     def _unset_statements(self, user: str, questions: list[str]) -> None:
         """Take these messages, whose reply went, out of search if no reply of theirs is left."""
