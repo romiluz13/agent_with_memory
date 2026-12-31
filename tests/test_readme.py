@@ -22,6 +22,7 @@ from agent_with_memory import (
     Memory,
     ModelExtractor,
     NewFact,
+    RememberExtractor,
     UserMemoryMiddleware,
 )
 
@@ -302,8 +303,8 @@ def met(thing: Any, found: set[type]) -> set[type]:
 def test_the_package_exports_what_a_developer_meets_and_nothing_else() -> None:
     methods = [method for name, method in vars(Memory).items() if not name.startswith("_")]
     methods += [UserMemoryMiddleware.__init__, UserMemoryMiddleware.extract, Extractor.__call__]
-    methods += [ModelExtractor.__init__, ModelExtractor.__call__]
-    classes: set[type] = {UserMemoryMiddleware, ModelExtractor}
+    methods += [ModelExtractor.__init__, ModelExtractor.__call__, RememberExtractor.__call__]
+    classes: set[type] = {UserMemoryMiddleware, ModelExtractor, RememberExtractor}
     for method in methods:
         for type_ in get_type_hints(method).values():
             met(type_, classes)
