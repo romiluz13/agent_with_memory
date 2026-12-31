@@ -93,18 +93,34 @@ class ThreadKeys:
         """
         return str(self._begin(user)["key"])
 
+    def key_of(self, user: str) -> str | None:
+        """As `begin`, but None for a user of whom nothing is stored, and nothing is created."""
+        document = self._finished(user)
+        return None if document is None else str(document["key"])
+
     def _begin(self, user: str) -> Document:
-        while (document := self._document(user)) is None or "threads_left" in document:
-            if document is None:
-                new = {"kind": "user", "key": str(ObjectId())}
-                self._collection.update_one(_of(user), {"$setOnInsert": new}, upsert=True)
-            else:
-                self.clear(user)
+        while (document := self._finished(user)) is None:
+            new = {"kind": "user", "key": str(ObjectId())}
+            self._collection.update_one(_of(user), {"$setOnInsert": new}, upsert=True)
+        return document
+
+    def _finished(self, user: str) -> Document | None:
+        """The user's document, once nothing that a forget left is there."""
+        while (document := self._document(user)) is not None and "threads_left" in document:
+            self.clear(user)
         return document
 
     def begin_run(self, thread_id: str | None) -> Run:
         user, conversation = owner(thread_id)
-        document = self._begin(user)
+        return self._run(user, conversation, self._begin(user))
+
+    def join_run(self, thread_id: str) -> Run | None:
+        """As `begin_run`, but None for a user of whom nothing is stored, and nothing is created."""
+        user, conversation = owner(thread_id)
+        document = self._finished(user)
+        return None if document is None else self._run(user, conversation, document)
+
+    def _run(self, user: str, conversation: str, document: Document) -> Run:
         # Read after the key. If there is a forget in between, the key is old and the run is void.
         markers = self._collection.find({"user": user, "kind": "forgotten"}, {"_id": 1})
         forgotten = frozenset(marker["_id"] for marker in markers)

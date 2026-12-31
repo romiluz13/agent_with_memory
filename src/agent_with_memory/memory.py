@@ -128,7 +128,9 @@ class Memory:
         # Before the transaction, because it can take long.
         self._search.add_vectors([fact])
         with patience():
-            key = self._keys.begin(user)
+            key = self._keys.key_of(user)
+        if key is None:  # Forgotten meanwhile, so there is no fact, and nobody to create.
+            raise ValueError(refusal)
         now = datetime.now(UTC)
         # To the millisecond, as MongoDB keeps it, so that what is returned is what is stored.
         now = now.replace(microsecond=now.microsecond // 1000 * 1000)
@@ -316,11 +318,15 @@ class Memory:
     def _turn_of(self, user: str, message_id: str) -> Turn:
         """For `UserMemoryMiddleware.extract`: the same outside a run, for a stored message."""
         # First: it finishes a killed forget, and the message may go with that.
-        self._keys.begin(named(user))
+        self._keys.key_of(named(user))
         conversation = own_event(self._collection, user, message_id)["conversation"]
         if conversation is None:
             raise ValueError(f"{message_id!r} is a correction, and no extractor reads one.")
-        return self._new_turn(self._keys.begin_run(make_thread_id(user, conversation)))
+        # Never creates the user: `forget_user` may have run since the line above.
+        run = self._keys.join_run(make_thread_id(user, conversation))
+        if run is None:
+            raise ValueError(f"User {user!r} has no message {message_id!r}.")
+        return self._new_turn(run)
 
     def _retries(self, user: str, tries_below: int | None = None) -> Iterator[tuple[Turn, str]]:
         """For `UserMemoryMiddleware`: the user's failed messages that may be retried, oldest first.

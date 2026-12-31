@@ -321,6 +321,51 @@ def test_a_forget_while_a_retry_runs_stores_nothing(
     assert texts(memory) == [] and places_holding("Paris", db) == set()
 
 
+def test_a_retry_of_a_user_who_was_forgotten_meanwhile_stores_nothing(
+    db: Database[Document], memory: Memory
+) -> None:
+    extractor = Flaky()
+    held = Held(extractor)
+    held.go.set()
+    chat, middleware = behind(memory, held)
+    done(chat, middleware, "I live in Paris.")
+    done(chat, middleware, "I have a zebra.")
+    extractor.down = False
+    held.go, held.entered = Event(), Event()
+    retry = threading.Thread(target=lambda: middleware.extract_failed("alice"), daemon=True)
+    retry.start()
+    assert held.entered.wait(30), "the first of the two is read"
+
+    memory.forget_user("alice")
+    held.go.set()
+    retry.join(30)
+
+    assert not retry.is_alive()
+    assert [name for name in db.list_collection_names() if db[name].count_documents({})] == []
+
+
+def test_extracting_or_correcting_for_a_forgotten_user_stores_nothing(
+    db: Database[Document], memory: Memory
+) -> None:
+    class ForgetsMeanwhile(Meanings):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            if texts == ["Lives in Rome"]:
+                memory.forget_user("alice")
+            return super().embed_documents(texts)
+
+    memory = Memory(db["memory"], ForgetsMeanwhile())
+    chat = Chat(memory)
+    chat.say("I live in Paris.")
+    [fact] = memory.current_facts("alice")
+
+    with pytest.raises(ValueError, match="has no current fact"):
+        memory.correct("alice", fact.id, "Lives in Rome")
+    with pytest.raises(ValueError, match="has no message"):
+        extract(chat, fact.source)
+
+    assert [name for name in db.list_collection_names() if db[name].count_documents({})] == []
+
+
 HUNG = """
 import threading
 
