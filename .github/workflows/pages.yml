@@ -7,7 +7,7 @@ on:
     types: [published]
   workflow_dispatch:
   push:
-    branches: [main, v2]
+    branches: [main]
     paths: [site/**, tests/page/**, tests/test_page.py, README.md, pyproject.toml, .github/workflows/pages.yml]
   pull_request:
     paths: [site/**, tests/page/**, tests/test_page.py, README.md, pyproject.toml, .github/workflows/pages.yml]

@@ -1,6 +1,6 @@
 # What gone means
 
-"Forgotten" means that what was deleted is in no document that the application reads, checkpoints included. It does not mean that no copy exists anywhere. The database's log, its backups, the files of a search index, traces and the model and embedding providers are out of reach, and the library says so instead of promising more. Text that only repeats the same thing in other words is not found either: the preview lists the replies that may, and the user chooses.
+"Forgotten" means that what was deleted is in no document that the application reads, checkpoints included. It does not mean that no copy exists anywhere. The database's log, its backups, the files of a search index, traces and the model and embedding providers are out of reach, and the library says so instead of promising more. Text that only repeats the same thing in other words is not found either: the preview lists the replies that may, and the user chooses. With recall of past messages on, it also lists similar messages, and deletes none of them by itself.
 
 ## Considered Options
 

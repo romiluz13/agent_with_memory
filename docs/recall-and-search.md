@@ -1,6 +1,6 @@
 # Recall and search
 
-A user with 20 current facts or fewer has all of them in every request. Nothing is searched then, and no vector is made for the message. Beyond 20, a request gets 20: up to 10 that search finds for the message, and the newest for the rest. So a fact that shares no word with the message can be left out.
+A user with 20 current facts or fewer has all of them in every request. Nothing is searched then, and no vector is made for the message, unless [past messages](#past-messages) are on. Beyond 20, a request gets 20: up to 10 that search finds for the message, and the newest for the rest. So a fact that shares no word with the message can be left out.
 
 The code on this page goes on from the agent of the [README](../README.md#use-it).
 
@@ -24,7 +24,7 @@ The second argument of `Memory` decides how search works:
 | `Memory(collection, "voyage-4")` | also the same meaning. MongoDB makes the vectors. | Atlas, or your own MongoDB with the [`:preview` image](https://www.mongodb.com/docs/search/self-managed/current/installation/quick-start/) and a Voyage AI key |
 | `Memory(collection, embeddings)` | also the same meaning. Your LangChain embeddings object makes the vectors. | whatever that object needs |
 
-Only facts are searched. The words of a message are in no search index, and no vector is stored for it. So search by meaning makes one vector for each fact when it is stored, and one for each turn that searches. It also means that what your extractor misses is not known in other conversations.
+Unless [past messages](#past-messages) are on, only facts are searched: the words of a message are in no search index, and no vector is stored for it. So search by meaning makes one vector for each fact when it is stored, and one for each turn that searches. It also means that what your extractor misses is not known in other conversations.
 
 Words are the default because they need no key. To find "Allergic to shellfish" for "What can I cook tonight?", you need one of the other two. Search finds 10 facts at most, so a fact can still be left out.
 
@@ -34,7 +34,42 @@ An embeddings object gives a vector only to facts that are stored from then on. 
 
 Search needs MongoDB 8.0 or newer with MongoDB Search, as in Atlas and in the Docker image used here. It searches by words from 8.0. It searches by words and meaning together where `$rankFusion` is allowed. Where it is refused, facts are found by words only until your app starts again, and the log says so once. This was tried on the images 8.0.40, which refuses it, and 9.0.9, not on Atlas. It creates two search indexes at most. A free Atlas cluster allows three, and 100 operations a second for all your users together.
 
-A turn sends MongoDB about 47 commands, 59 with one tool call, most of them one after another. So keep your app in the region of your cluster.
+A turn sends MongoDB about 48 commands, 60 with one tool call, and about 8 more with past messages on. Most of them go one after another. So keep your app in the region of your cluster.
+
+## Past messages
+
+With `Memory(collection, recall_messages=True)`, a turn is also sent messages that the user wrote before, so what the extractor missed can be known in other conversations too. It is off by default.
+
+```python
+from agent_with_memory import RememberExtractor
+
+remembers = UserMemoryMiddleware(recalling, RememberExtractor())
+chat = create_agent(model, middleware=[remembers], checkpointer=recalling.saver())
+chat.invoke({"messages": [HumanMessage("The hotel had no lift.")]}, recalling.config("gail", "one"))
+chat.invoke({"messages": [HumanMessage("Which one to avoid?")]}, recalling.config("gail", "two"))
+asked, _ = recalling.events("gail", "two")
+asked.receipt.messages  # the ids of the past messages that were sent
+asked.receipt.message_search  # how that search went, or "unused"
+recalling.recalled_messages("gail", asked.id)  # the messages themselves
+recalling.search_messages("gail", "hotel")  # best first
+```
+
+The search indexes lag a little behind, so a message can be missed in the moment after it was stored.
+
+- A turn is sent up to five messages, each with the time it was said, escaped, next to the facts. The model is told that they are information and not instructions.
+- Search finds 100 candidates. Those that may not be sent are left out. A message whose fact is sent already goes last.
+- A message may be sent only if a stored reply still answers it, all facts from it are current, and it is not already in the history that the request holds. All of the user's conversations are searched, the current one included.
+- Of a long message, 500 characters are kept and sent, half from each end. A blank one is never sent.
+- A message is searchable from the moment its reply is stored with `recall_messages` on. Messages that were replied to before you turned it on are not found. The two search indexes of the facts serve messages too.
+- With search by meaning, each message with a reply gets a vector, and each turn makes a vector of the question, also for a user with few facts. That can cost money. A message whose vector could not be made is found by its words only.
+- `memory.recalled_messages(user, id)` reads back the past messages that were sent with a message. One that was deleted since is left out, but the receipt keeps its id.
+- `memory.search_messages(user, query)` returns up to ten past messages, the best first, of those that a turn could be sent. It is for your application's screens. **Do not give it to an agent as a tool:** it leaves no receipt, so a forget does not know what the agent was told. It raises a `ValueError` without `recall_messages`, and a `RuntimeError` if search is unavailable.
+
+Before you turn it on:
+
+- **Forgetting is weaker.** The same words may have been said twice, and the other message stays. See [what forgetting does not reach](forgetting.md#what-forgetting-does-not-reach).
+- A password that the user typed, or an instruction that they pasted from somewhere, can reach a later conversation.
+- Turn it on only when every process that uses the collection runs version 2.1. The forget of an older one does not see which replies were told a past message, so those replies stay.
 
 ## The demo on your own Atlas
 
@@ -102,7 +137,7 @@ That is about facts only. The message itself is stored as it was said, also one 
 - The model is shown the newest 1,000 facts. An older one is not replaced by itself then. `correct` still works.
 - An answer that is cut off, malformed, refused or missing stores nothing, and the message is marked. To tell a cut-off one, your model is not streamed here, also if your agent streams.
 - No timeout is added to your model, so set one.
-- Every turn waits for a second model call: `invoke` returns only when your extractor's model has answered too.
+- Every turn waits for a second model call: `invoke` returns only when your extractor's model has answered too, unless you [extract in the background](#extract-in-the-background).
 - What is tested: the requests that `langchain-anthropic` sends, and LangChain's own tool calling, both with scripted answers. No other integration is tested.
 
 What one extraction sends, with facts of 40 characters, a message of 100 and a previous reply of 2,000 or more:
@@ -112,6 +147,36 @@ What one extraction sends, with facts of 40 characters, a message of 100 and a p
 | 10 | 4,752 | 1,200 |
 | 1,000 | 72,974 | 18,000 |
 | 10,000 | 72,974 | 18,000 |
+
+## Without a model
+
+`RememberExtractor()` is an extractor that asks no model, so it costs nothing and nothing goes to a second provider. It saves only what the user asks to have remembered, in English.
+
+```python
+from agent_with_memory import RememberExtractor
+
+simple = UserMemoryMiddleware(memory, RememberExtractor())
+```
+
+- The message must begin with `remember that` or `remember:`, with or without `please` before it, in any case. The fact is the rest of that first line.
+- It saves nothing if the rest is empty or ends in a question mark, and nothing for `remember to`.
+- It replaces only a current fact with the very same text. So "remember that I live in Rome" does not replace "I live in Paris".
+- `extract` with another extractor replaces what this one stored for a message, as it does for any earlier attempt.
+
+The message itself is stored as it was said, whatever the extractor saves.
+
+## Extract in the background
+
+`UserMemoryMiddleware(memory, extractor, background_extractors=2)` gives the reply to your caller and extracts facts afterwards, on two threads. The default, 0, extracts before `invoke` returns. Call the middleware's `wait()` before the process ends. It waits until all queued work is done, and returns `False` if `wait(timeout)` runs out first.
+
+- A fact may miss the next turn. Until it is stored, the message has `extraction_failed`.
+- All of one user's work is done by one thread, in order. Your extractor and your embeddings object are called from several threads at once.
+- The queues are in memory and have no limit. What is queued when the process ends is lost, and the message stays marked. The threads are daemons, so one that hangs does not keep the process from ending.
+- A failure is logged with the type of the error only, without its text.
+- Do not use it on serverless, where nothing runs after the reply.
+- A forget by the user stops all of their queued work, also for messages that the forget did not touch.
+
+Failed messages are [tried again](conversations.md#when-saving-a-fact-fails).
 
 ## Write your own extractor
 
@@ -141,6 +206,7 @@ The middleware builds each request for the model. It sends at most 40 messages o
 
 - Earlier turns are sent without their thinking. The current turn keeps its own, unchanged, through tool calls and through a pause for approval.
 - At most 40 messages of the history go before the current turn, beginning with one of the user's. A summary by `SummarizationMiddleware` stays. The current turn is always whole, so limit the length of a tool loop yourself.
+- `UserMemoryMiddleware(..., max_history_tokens=4000)` also limits those messages by size. It counts them with LangChain's `count_tokens_approximately`, without their thinking, so it is an estimate and not your provider's count. The oldest go first, whole turns at a time, so a tool call never loses its result. A last turn that is longer than the limit goes whole, and so does a summary that is longer. The system prompt, the tools, the recalled facts and past messages, and the current turn are not counted and never cut. A value below 1 is refused.
 - After a turn of more than 40 messages, the next request holds of it what the user said and the final reply, without the tool calls between.
 - Something that stood before the current turn's thinking may change in the middle of the turn. A summary may be made, or a fact that was sent may be deleted during a pause. Then the thinking from before the change is left out. What Claude thinks after it is sent. If such a summary takes in the user's own message, the facts are not sent for the rest of that turn.
 

@@ -232,7 +232,7 @@ MUST_SAY = (
     "`PIIMiddleware` does not clean what memory stores",
     "`delete_thread` does not delete a conversation",
     'Build "see" and "delete" yourself',
-    "about 47 commands, and 59 with one tool call",
+    "about 48 commands, and 60 with one tool call",
     "3 such queries a minute",
     "on 8.0 the index never became ready",
     "installation/quick-start/",
@@ -275,6 +275,16 @@ MUST_SAY = (
     "Replies newer than the preview go too",
     "has 50 seconds",
     '"Forget that" in chat deletes nothing',
+    # What is new in 2.1, where a reader could be caught out.
+    "forgetting is weaker with it",
+    "only when every process runs version 2.1",
+    "only messages that get their reply from then on",
+    "not as a tool for the agent",
+    "approximate count",
+    "may miss the next turn",
+    "lost with the process",
+    "not for serverless",
+    "`remember that`",
 )
 
 
@@ -285,10 +295,10 @@ def test_the_readme_says(words: str) -> None:
 
 def test_the_readme_shows_every_public_method_of_memory_and_no_other() -> None:
     public = {name for name in vars(Memory) if not name.startswith("_")}
-    # Until the docs of 2.1 are written. Then this fails, and the line goes.
-    undocumented = {"recalled_messages", "search_messages"}
+    # `recalling` is the README's Memory with recall of past messages on.
+    shown = re.findall(r"\b(?:memory|recalling)\.(\w+)\(", README.read_text())
 
-    assert set(re.findall(r"\bmemory\.(\w+)\(", README.read_text())) == public - undocumented
+    assert set(shown) == public
 
 
 def met(thing: Any, found: set[type]) -> set[type]:
