@@ -23,13 +23,20 @@ from agent_with_memory.documents import (
     to_fact,
 )
 from agent_with_memory.forgetting import Forgetting, Forgotten, Preview
-from agent_with_memory.queries import closing, current, facts_by_id, newest, own_event
+from agent_with_memory.queries import (
+    closing,
+    current,
+    facts_by_id,
+    newest,
+    own_event,
+    recallable,
+)
 from agent_with_memory.saver import ForgettingSaver
-from agent_with_memory.search import Search
+from agent_with_memory.search import Query, Search
 from agent_with_memory.thread_ids import make_thread_id, named
 from agent_with_memory.thread_keys import RUN, Run, ThreadKeys
 from agent_with_memory.time_limits import patience
-from agent_with_memory.turn import Turn
+from agent_with_memory.turn import CANDIDATES, Turn
 
 # The indexes of the collection, but for those of search. `check` looks for them.
 INDEX_KEYS = (
@@ -220,6 +227,37 @@ class Memory:
             Recalled(seen, fact, events.get(fact.source) if fact else None)
             for seen, fact in ((seen, facts.get(seen.id)) for seen in sent)
         ]
+
+    def recalled_messages(self, user: str, message_id: str) -> list[Event]:
+        """The past messages that were in the request of this message, in their order.
+
+        One that was deleted since is not among them. The receipt still has its id.
+        """
+        message = to_event(own_event(self._collection, named(user), message_id))
+        ids = message.receipt.messages if message.receipt else ()
+        said = {"kind": "event", "user": user, "_id": {"$in": [*ids]}}
+        events = {event["_id"]: to_event(event) for event in self._collection.find(said)}
+        return [events[id] for id in ids if id in events]
+
+    def search_messages(self, user: str, query: str) -> list[Event]:
+        """Up to ten past messages of the user that fit the query, the best first.
+
+        Of those that a turn could be sent, with `recall_messages`. It is for the screens of an
+        application. Do not give it to an agent as a tool: it leaves no receipt, so a forget would
+        not know what the agent was told.
+        """
+        named(user)
+        if not self._recall_messages:
+            raise ValueError("Messages are searched only with Memory(..., recall_messages=True).")
+        said = {"kind": "event", "user": user}
+        wanted = Query(said, CANDIDATES, CANDIDATES)
+        [(candidates, searched)] = self._search.find_each(query, wanted)
+        if searched == "unavailable":
+            raise RuntimeError("Search is unavailable. The log says why.")
+        with patience():
+            ids = [candidate["_id"] for candidate in candidates]
+            found = recallable(self._collection, user, ids)
+        return [to_event(message) for message in found[:10]]
 
     def preview(self, user: str, fact_or_message_id: str) -> Preview:
         """What `forget` would delete, and what would change. It changes nothing.
