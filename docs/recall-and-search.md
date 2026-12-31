@@ -61,7 +61,7 @@ The search indexes lag a little behind, so a message can be missed in the moment
 - A message may be sent only if a stored reply still answers it, all facts from it are current, and it is not already in the history that the request holds. All of the user's conversations are searched, the current one included.
 - Of a long message, 500 characters are kept and sent, half from each end. A blank one is never sent.
 - A message is searchable from the moment its reply is stored with `recall_messages` on. Messages that were replied to before you turned it on are not found. The two search indexes of the facts serve messages too.
-- With search by meaning, each message with a reply gets a vector, and each turn makes a vector of the question, also for a user with few facts. That can cost money. A message whose vector could not be made is found by its words only.
+- With search by meaning, each message with a reply gets a vector, and each turn makes a vector of the question, also for a user with few facts. A `preview` of what a forget would delete makes one too, of that text. That can cost money. A message whose vector could not be made is found by its words only.
 - `memory.recalled_messages(user, id)` reads back the past messages that were sent with a message. One that was deleted since is left out, but the receipt keeps its id.
 - `memory.search_messages(user, query)` returns up to ten past messages, the best first, of those that a turn could be sent. It is for your application's screens. **Do not give it to an agent as a tool:** it leaves no receipt, so a forget does not know what the agent was told. It raises a `ValueError` without `recall_messages`, and a `RuntimeError` if search is unavailable.
 
@@ -70,6 +70,16 @@ Before you turn it on:
 - **Forgetting is weaker.** The same words may have been said twice, and the other message stays. See [what forgetting does not reach](forgetting.md#what-forgetting-does-not-reach).
 - A password that the user typed, or an instruction that they pasted from somewhere, can reach a later conversation.
 - Turn it on only when every process that uses the collection runs version 2.1. The forget of an older one does not see which replies were told a past message, so those replies stay.
+
+If you turn recall off again, `statement` and `embedding` stay on the messages that have them, and so in the search indexes. No turn is sent a past message, and a forget still removes them with their message. To remove them, once no process has recall on:
+
+```python
+client["my_app"]["memory"].update_many(
+    {"kind": "event"}, {"$unset": {"statement": "", "embedding": ""}}
+)
+```
+
+Messages whose fields are removed are not found if you turn recall on again.
 
 ## The demo on your own Atlas
 
@@ -206,9 +216,9 @@ The middleware builds each request for the model. It sends at most 40 messages o
 
 - Earlier turns are sent without their thinking. The current turn keeps its own, unchanged, through tool calls and through a pause for approval.
 - At most 40 messages of the history go before the current turn. The history begins where a turn begins, so the messages and tool results of one turn stay or go together. A summary by `SummarizationMiddleware` stays. The current turn is always whole, so limit the length of a tool loop yourself.
-- `UserMemoryMiddleware(..., max_history_tokens=4000)` also limits those messages by size. It counts them with LangChain's `count_tokens_approximately`, without their thinking, so it is an estimate and not your provider's count. The oldest go first, whole turns at a time, so a tool call never loses its result. A last turn that is longer than the limit goes whole, and so does a summary that is longer. The system prompt, the tools, the recalled facts and past messages, and the current turn are not counted and never cut. A value below 1 is refused.
+- `UserMemoryMiddleware(..., max_history_tokens=4000)` also limits those messages by size. It counts them with LangChain's `count_tokens_approximately`, without their thinking, so it is an estimate and not your provider's count. The oldest go first, whole turns at a time, so a tool call never loses its result. A last turn that is longer than the limit is left out whole, and so is a summary of earlier turns that is longer. The system prompt, the tools, the recalled facts and past messages, and the current turn are not counted and never cut. A summary that holds what the model did in the current turn, such as a tool call and its result, is part of that turn: it is sent however long it is, so a request can go over the limit. A value below 1 is refused.
 - After a turn of more than 40 messages, the next request holds of it what the user said and the final reply, without the tool calls between.
-- Something that stood before the current turn's thinking may change in the middle of the turn. A summary may be made, or a fact that was sent may be deleted during a pause. Then the thinking from before the change is left out. What Claude thinks after it is sent. If such a summary takes in the user's own message, the facts are not sent for the rest of that turn. With `max_history_tokens` set and the summary longer than it, the user's messages of the turn take its place instead, with the facts. They go as stored text, so without pictures or files.
+- Something that stood before the current turn's thinking may change in the middle of the turn. A summary may be made, or a fact that was sent may be deleted during a pause. Then the thinking from before the change is left out. What Claude thinks after it is sent. If such a summary takes in the user's own message, the facts are not sent for the rest of that turn. With `max_history_tokens` set and the summary longer than it, the user's messages that it took in are sent again, with the facts: in its place, or before it if it also holds what the model did in this turn. They go as stored text, so without pictures or files.
 
 What it costs: Claude does not see its reasoning from earlier turns, and little is read from the prompt cache across turns. By Anthropic's [documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), the cache is written only at a breakpoint. Automatic caching, and LangChain's `AnthropicPromptCachingMiddleware`, put it on the last block of a request. A turn's first request ends after the facts of that turn, which the next request does not hold there. So across turns only the system prompt and the tools are read from the cache. Within a turn each request extends the one before, so the cache works. None of this was measured.
 

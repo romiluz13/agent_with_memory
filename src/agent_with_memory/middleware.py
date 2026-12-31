@@ -128,7 +128,8 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     `max_history_tokens` limits the messages before the current turn that a request carries, as
     LangChain's `count_tokens_approximately` counts them without their thinking. The oldest go
     first, a whole turn at a time, and a summary that is longer than the limit goes too. The system
-    prompt, the tools, the recalled facts and the current turn are not counted and never cut.
+    prompt, the tools, the recalled facts and the current turn are not counted and never cut, nor
+    is a summary that holds what the model did in this turn.
 
     With `background_extractors`, so many threads extract facts after the reply has been given, so
     a fact may be missing in the next turn. All of one user's work is done by one of them. Call

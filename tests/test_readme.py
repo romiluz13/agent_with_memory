@@ -119,6 +119,9 @@ def test_the_code_of_recall_and_search_runs_after_the_readmes(
     assert [change.replaced_by for change in paris.changes] == [rome.id, None]
     [own] = names["extractor"]("I live in Oslo.", previous_reply=None, current_facts=[])
     assert own == NewFact("I live in Oslo."), "the extractor that a reader would copy"
+    assert names["asked"], "past messages were in search"
+    left = {"kind": "event", "statement": {"$exists": True}}
+    assert not db["memory"].count_documents(left), "the command that removes them"
     names["client"].close()
 
 

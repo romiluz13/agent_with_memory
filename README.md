@@ -29,7 +29,7 @@ docker image rm mongodb/mongodb-atlas-local:9.0.9
 
 To chat with Claude there, set `ANTHROPIC_API_KEY` and run `uv run --no-dev --group claude demo --claude`. It costs money and sends what you type to Anthropic, with no proxy and no other address from your environment. See [the demo on your own Atlas](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#the-demo-on-your-own-atlas).
 
-This library is for [LangChain](https://docs.langchain.com/oss/python/langchain/agents) agents. The facts from what a user says in one conversation are known in their next one, and to nobody else. When saving or search fails, you can see it.
+The facts from what a user says in one conversation are known in their next one, and to nobody else. When saving or search fails, you can see it.
 
 It has been tried on Linux only. It replaces version 1 (tag `v1`); no code or data carries over.
 
@@ -57,9 +57,9 @@ Install from this address, not from PyPI: the name there is not ours. `uv add` w
 pip install "agent-with-memory @ git+https://github.com/romiluz13/agent_with_memory@v2.1.0" langchain-anthropic
 ```
 
-The example needs an Anthropic key and costs a little. Without one, use a LangChain fake chat model that answers with an `AIMessage`, and [a small extractor of your own](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#write-your-own-extractor).
+The example needs an Anthropic key and costs a little. Without one, use a LangChain fake chat model and [a small extractor of your own](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/recall-and-search.md#write-your-own-extractor).
 
-Start MongoDB with `docker compose up -d --wait` in the clone, or use your own.
+Start MongoDB with `docker compose up -d --wait` in the clone, or use your own. `docker compose down -v` removes it and its data.
 
 ```python
 from langchain.agents import create_agent
@@ -86,7 +86,7 @@ agent.invoke({"messages": [HumanMessage("I live in Paris.")]}, memory.config("al
 agent.invoke({"messages": [HumanMessage("Where should I eat?")]}, memory.config("alice", "second"))
 ```
 
-- **Screen:** there is none for your users. Build "see" and "delete" yourself. `delete_thread` does not delete a conversation: it comes back.
+- **Screen:** none is included. Build "see" and "delete" yourself. `delete_thread` does not delete a conversation: it comes back.
 - **Saver:** only `memory.saver()` works. It connects at once, so MongoDB must be up at startup.
 - **Order:** put `UserMemoryMiddleware` before any middleware that adds a message, or it counts as the user's.
 - **Config:** use `memory.config(user, conversation)`. It is not authentication. Never `str()` a missing user id.
@@ -139,14 +139,14 @@ If a reply fails, the message is kept: send the same object again. It may have i
 
 ## Forgetting has limits
 
-[All of it is explained here](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/forgetting.md).
+[Explained here](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/forgetting.md).
 
 **What it does not reach:**
 
 - The database's log and backups, and a search index's files until MongoDB cleans them.
 - What already left: model and embedding providers, traces and logs (`LANGSMITH_TRACING` sends every turn), browsers.
 - Files that other middleware or tools write. Deep Agents' old messages go only with its default backend.
-- Other messages that say the same, the replies to them, and `same_text` facts.
+- Other messages that say the same, the replies to them, `same_text` facts, and a fact saved from a "yes" to a reply that repeated one.
 - A reply you keep may repeat the fact, and goes to the model again. To delete it later, another preview must list it, or use `forget_user`.
 - Threads that another checkpointer stored.
 - History that a caller sends again: a deleted message is left out only under its old id, and tool calls and results are never recognised.
@@ -184,7 +184,7 @@ After one turn, on a development database:
 python -m agent_with_memory.check myapp.memory:memory
 ```
 
-It writes and deletes users of its own, finishes deletes that were cut off, and prints `PASS`, `FAIL` or `UNKNOWN` for each promise. Exit code 0 means that all passed. It does not try your agent, model or extractor. [More on the check](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/forgetting.md#check-it-on-your-setup).
+It writes and deletes users of its own, finishes deletes that were cut off, and prints `PASS`, `FAIL` or `UNKNOWN` for each promise. Exit code 0 means that all passed. It does not try your agent, model or extractor. [More](https://github.com/romiluz13/agent_with_memory/blob/v2.1.0/docs/forgetting.md#check-it-on-your-setup).
 
 ## More
 
