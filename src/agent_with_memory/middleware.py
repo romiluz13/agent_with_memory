@@ -9,7 +9,8 @@
 3. `wrap_tool_call` refuses a tool that has waited for approval if the user has said more since.
    Both of these end the turn if something was forgotten, before the call and after it.
 4. `after_agent` stores the reply, which completes the turn, and then extracts facts from what the
-   user said.
+   user said. With `background_extractors`, a background thread does that, and also tries older
+   failed extractions of the user again.
 
 If anything fails before the reply is stored, nothing of the turn is in a later request. The user's
 messages stay stored, unless `before_agent` failed before it could store them. All that a turn reads
@@ -22,6 +23,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
+from functools import partial
 from typing import Annotated, Any, NotRequired, Protocol, cast
 from weakref import WeakKeyDictionary
 
@@ -40,6 +42,7 @@ from langgraph.config import get_config
 from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
+from agent_with_memory.background import Background
 from agent_with_memory.documents import Event, Fact, NewFact
 from agent_with_memory.memory import Memory
 from agent_with_memory.model_request import BEGUN, for_model, history_of, is_reply
@@ -51,6 +54,9 @@ logger = logging.getLogger(__name__)
 
 # What one message of a turn carries: the facts, and the past messages.
 type Recalls = tuple[list[Fact], list[dict[str, Any]]]
+
+# How often a failed extraction is tried again by itself.
+RETRIES = 3
 
 NOTHING_NEW = (
     "There is no new message. One that failed may have its reply all the same: look at its "
@@ -114,16 +120,28 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     LangChain's `count_tokens_approximately` counts them without their thinking. The oldest go
     first, a whole turn at a time, and a summary that is longer than the limit goes too. The system
     prompt, the tools, the recalled facts and the current turn are not counted and never cut.
+
+    With `background_extractors`, so many threads extract facts after the reply has been given, so
+    a fact may be missing in the next turn. All of one user's work is done by one of them. Call
+    `wait` before the process ends. Not for serverless, where nothing runs after the reply.
     """
 
     state_schema = TurnState
 
     def __init__(
-        self, memory: Memory, extractor: Extractor, *, max_history_tokens: int | None = None
+        self,
+        memory: Memory,
+        extractor: Extractor,
+        *,
+        max_history_tokens: int | None = None,
+        background_extractors: int = 0,
     ) -> None:
         super().__init__()
         if max_history_tokens is not None and max_history_tokens < 1:
             raise ValueError("max_history_tokens must be at least 1, or None for no limit")
+        if background_extractors < 0:
+            raise ValueError("background_extractors must be 0 or more")
+        self._background = Background(background_extractors) if background_extractors else None
         self._max_history_tokens = max_history_tokens
         self._memory = memory
         self._extractor = extractor
@@ -237,12 +255,20 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         completed = is_reply(reply)
         if completed:
             # Raises if something was forgotten meanwhile, and then no facts are extracted either.
-            turn.remember_reply(reply, asked, state["began"])
+            statements = turn.remember_reply(reply, asked, state["began"])
+            if statements:
+                self._do(turn.run.user, partial(turn.add_message_vectors, statements))
         for message_id in asked:
+            if self._background:
+                job = partial(self._extract_quietly, turn, message_id)
+                self._background.add(turn.run.user, job)
+                continue
             try:
                 self._extract(turn, message_id)
             except Exception:
                 logger.exception("No facts were saved from message %s", message_id)
+        if completed and self._background:
+            self._background.add(turn.run.user, partial(self._retry, turn.run.user, set(asked)))
         return {"asked": [], "replies": state["replies"] + 1} if completed else None
 
     def extract(self, user: str, message_id: str) -> None:
@@ -253,12 +279,60 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
         """
         self._extract(self._memory._turn_of(user, message_id), message_id)
 
-    def _extract(self, turn: Turn, message_id: str) -> None:
+    def extract_failed(self, user: str) -> list[str]:
+        """Try the user's failed extractions again, oldest first, and give the ids still failing.
+
+        It takes a message only if its reply is stored and its turn began after the user's last
+        forget. Those that it leaves stay in `memory.failed_extractions`, and `extract` reads one
+        all the same. There is no limit to how often this tries.
+        """
+        failing = [
+            message_id
+            for turn, message_id in self._memory._retries(user)
+            if not self._extract_quietly(turn, message_id)
+        ]
+        # One that was forgotten meanwhile is gone, and fails no longer.
+        still = {event.id for event in self._memory.failed_extractions(user)}
+        return [message_id for message_id in failing if message_id in still]
+
+    def _retry(self, user: str, apart_from: set[str]) -> None:
+        """What the background thread does after a turn: the older failed messages once more."""
+        for turn, message_id in self._memory._retries(user, RETRIES):
+            if message_id not in apart_from and turn.count_try(message_id, RETRIES):
+                self._extract_quietly(turn, message_id)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait until the background threads have done all their work, for shutdown.
+
+        False if `timeout` seconds pass first. Without `background_extractors` there is none.
+        """
+        return self._background.wait(timeout) if self._background else True
+
+    def _do(self, user: str, job: Callable[[], object]) -> None:
+        """Do it on the user's background thread, or here if there is none."""
+        if self._background:
+            self._background.add(user, job)
+        else:
+            job()
+
+    def _extract_quietly(self, turn: Turn, message_id: str) -> bool:
+        """Extract from a message that still says `extraction_failed`. False if that failed."""
+        try:
+            if turn.has_failed(message_id):
+                self._extract(turn, message_id, only_failed=True)
+        except Exception as error:
+            # Only the type: the rest may hold the user's words.
+            why = type(error).__name__
+            logger.warning("No facts were saved from message %s (%s)", message_id, why)
+            return False
+        return True
+
+    def _extract(self, turn: Turn, message_id: str, *, only_failed: bool = False) -> None:
         text, previous_reply, facts = turn.start_extraction(message_id)
         turn.refuse_if_forgotten()
         found = self._extractor(text, previous_reply=previous_reply, current_facts=facts)
         # Raises if something was forgotten meanwhile, because what was found may repeat it.
-        turn.set_facts(message_id, found)
+        turn.set_facts(message_id, found, only_failed=only_failed)
 
     # MongoDB and the extractor block, so every async hook uses a thread, those above too.
 

@@ -1,6 +1,8 @@
 """`Memory`: what an application calls to show a user's facts, and to change and delete them."""
 
 from collections.abc import Collection as Ids
+from collections.abc import Iterator
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -319,6 +321,23 @@ class Memory:
         if conversation is None:
             raise ValueError(f"{message_id!r} is a correction, and no extractor reads one.")
         return self._new_turn(self._keys.begin_run(make_thread_id(user, conversation)))
+
+    def _retries(self, user: str, tries_below: int | None = None) -> Iterator[tuple[Turn, str]]:
+        """For `UserMemoryMiddleware`: the user's failed messages that may be retried, oldest first.
+
+        Each with a turn of its own conversation that begins now, and only then is it asked whether
+        the message may be taken. With `tries_below`, those that had fewer automatic retries.
+        """
+        failed = {"kind": "event", "user": named(user), "extraction_failed": True}
+        # Messages that were stored before there were retries have no count, and none takes them.
+        counted = {"$exists": True} if tries_below is None else {"$lt": tries_below}
+        found = self._collection.find({**failed, "extraction_tries": counted}, {"_id": 1})
+        for message in list(found.sort("time", ASCENDING)):
+            # It may be gone since the query.
+            with suppress(ValueError):
+                turn = self._turn_of(user, message["_id"])
+                if turn.may_retry(message["_id"]):
+                    yield turn, message["_id"]
 
     def _new_turn(self, run: Run) -> Turn:
         return Turn(self._collection, self._search, self._keys, run, self._recall_messages)

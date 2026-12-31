@@ -62,6 +62,7 @@ class Run:
     key: str
     forgotten: frozenset[str]  # The ids of the messages and replies that this user has deleted.
     began: datetime  # By the clock of MongoDB, because those of two servers differ.
+    forgot: datetime | None = None  # When the user last forgot something, by MongoDB's clock.
     from_earlier: bool = False  # Whether the caller named a checkpoint that is not the newest.
 
     def refuse_branch(self) -> None:
@@ -108,7 +109,8 @@ class ThreadKeys:
         markers = self._collection.find({"user": user, "kind": "forgotten"}, {"_id": 1})
         forgotten = frozenset(marker["_id"] for marker in markers)
         key, now = str(document["key"]), document["now"]
-        return Run(self._collection.full_name, user, conversation, key, forgotten, now)
+        memory, forgot = self._collection.full_name, document.get("forgot_at")
+        return Run(memory, user, conversation, key, forgotten, now, forgot)
 
     def is_current(self, run: Run) -> bool:
         document = self._document(run.user)
@@ -145,7 +147,9 @@ class ThreadKeys:
         """
         marks = {"threads_left": True, **({"leaving": True} if leaving else {})}
         new = {"kind": "user", "key": str(ObjectId()), **marks}
-        self._collection.update_one(_of(user), {"$set": new}, upsert=True)
+        # The time is for the retries: they take nothing that was said before it.
+        forget = {"$set": new, "$currentDate": {"forgot_at": True}}
+        self._collection.update_one(_of(user), forget, upsert=True)
 
     def transaction[T](self, steps: Callable[[], T]) -> T:
         """Take all the steps, or none. They run again if another process gets in between."""
@@ -223,7 +227,7 @@ class ThreadKeys:
         )
 
     def _document(self, user: str) -> Document | None:
-        fields = {"key": 1, "threads_left": 1, "leaving": 1, "now": "$$NOW"}
+        fields = {"key": 1, "threads_left": 1, "leaving": 1, "forgot_at": 1, "now": "$$NOW"}
         return self._collection.find_one(_of(user), fields)
 
 

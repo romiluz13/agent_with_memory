@@ -21,6 +21,7 @@ from agent_with_memory.documents import (
     to_fact,
 )
 from agent_with_memory.queries import (
+    answered,
     closed_by,
     closing,
     current,
@@ -81,7 +82,7 @@ class Turn:
         # Marked as having no facts as they are stored, so that nothing said can be lost unseen.
         events = [
             self._new_event("user", message, now + timedelta(milliseconds=place))
-            | {"extraction_failed": True}
+            | {"extraction_failed": True, "extraction_tries": 0}
             for place, message in enumerate(messages)
         ]
         self._write(lambda: self._store_events(events, self.run.began))
@@ -238,11 +239,14 @@ class Turn:
 
     # After the reply
 
-    def remember_reply(self, reply: AnyMessage, asked: Sequence[str], began: datetime) -> None:
+    def remember_reply(
+        self, reply: AnyMessage, asked: Sequence[str], began: datetime
+    ) -> list[Document]:
         """Store the reply to the user's messages `asked`. This completes the turn.
 
         The reply keeps what its questions were sent. With `recall_messages` each question gets its
-        `statement` too, from which on search finds it.
+        `statement` too, from which on search finds it. They are returned, for
+        `add_message_vectors`.
 
         `began` is when the turn did, also if it was paused since and this is a later run.
         """
@@ -267,15 +271,16 @@ class Turn:
                 self._update(question["_id"], fields)
 
         self._write(store)
-        self._add_message_vectors(statements)
+        return statements
 
-    def _add_message_vectors(self, statements: Sequence[Document]) -> None:
+    def add_message_vectors(self, statements: Sequence[Document]) -> None:
         """Give the stored statements of messages their vectors, if they are made here.
 
         After the reply is stored, because a slow embeddings object must not lose it.
         """
         embedded = [dict(statement) for statement in statements]
         try:
+            self.refuse_if_forgotten()  # It may have waited, so not to the embeddings either.
             self._search.add_vectors(embedded)
             if vectors := [one for one in embedded if "embedding" in one]:
 
@@ -307,12 +312,40 @@ class Turn:
         facts = newest(self._collection, as_before, "current_since")
         return event["text"], previous[0]["text"] if previous else None, [to_fact(f) for f in facts]
 
-    def set_facts(self, message_id: str, facts: Sequence[NewFact]) -> None:
+    def has_failed(self, message_id: str) -> bool:
+        """Whether the message of the user still says `extraction_failed`."""
+        return bool(self._own_event(message_id).get("extraction_failed"))
+
+    def may_retry(self, message_id: str) -> bool:
+        """Whether a retry may take this failed message of the user.
+
+        Not one without a stored reply, because its turn failed or still runs. And not one of a turn
+        that began before the user's last forget: it may say again what was forgotten.
+        """
+        event = self._own_event(message_id)
+        since_forget = self.run.forgot is None or event["began"] > self.run.forgot
+        return (
+            bool(event.get("extraction_failed"))
+            and since_forget
+            and bool(answered(self._collection, self._user, [event]))
+        )
+
+    @patience()
+    def count_try(self, message_id: str, most: int) -> bool:
+        """Count one automatic retry of the message. False if it has had `most` already."""
+        below = {**self._message(message_id), "extraction_tries": {"$lt": most}}
+        counted = self._collection.update_one(below, {"$inc": {"extraction_tries": 1}})
+        return counted.modified_count == 1
+
+    def set_facts(
+        self, message_id: str, facts: Sequence[NewFact], *, only_failed: bool = False
+    ) -> None:
         """Store the facts found in this message of the user, and no others from that message.
 
         A fact that an earlier attempt found too stays as it is. Its other facts are deleted, and
         what they replaced is current again. But once a later message or the user has changed one of
-        the message's facts, nothing here changes: that was decided with more knowledge.
+        the message's facts, nothing here changes: that was decided with more knowledge. With
+        `only_failed`, nothing changes either once another extraction has stored its facts.
 
         `replaces` is only a proposal. Of the facts it names, those that are this user's, current,
         said earlier and not restored since are replaced. The others stay as they are.
@@ -323,6 +356,8 @@ class Turn:
 
         def store() -> None:
             event = self._own_event(message_id)
+            if only_failed and not event.get("extraction_failed"):
+                return
             earlier = self._facts_from(message_id)
             if not any(fact["changes"] for fact in earlier):
                 self._store_facts(event, earlier, facts, embedded)
