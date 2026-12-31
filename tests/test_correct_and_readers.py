@@ -483,6 +483,7 @@ def test_a_field_that_a_later_version_adds_is_ignored(chat: Chat, db: Database[D
 
 # What docs/forgetting.md says the export leaves out, apart from markers and the user's document.
 NOT_EXPORTED = {
+    "extraction_tries",
     "kind",
     "user",
     "embedding",

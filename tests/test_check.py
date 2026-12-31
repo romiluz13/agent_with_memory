@@ -794,11 +794,11 @@ def the_turn_times_out(memory: Memory, patch: pytest.MonkeyPatch) -> None:
 def saving_a_fact_fails_once(memory: Memory, patch: pytest.MonkeyPatch) -> None:
     set_facts, calls = Turn.set_facts, []
 
-    def once(turn: Turn, *args: Any) -> None:
+    def once(turn: Turn, *args: Any, **kwargs: Any) -> None:
         calls.append(1)
         if len(calls) == 1:
             refused()
-        set_facts(turn, *args)
+        set_facts(turn, *args, **kwargs)
 
     patch.setattr(Turn, "set_facts", once)
 
