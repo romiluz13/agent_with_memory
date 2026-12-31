@@ -18,6 +18,7 @@ from langchain_core.messages import (
     SystemMessage,
     trim_messages,
 )
+from langchain_core.messages.utils import count_tokens_approximately
 
 from agent_with_memory.documents import Fact
 
@@ -37,6 +38,7 @@ def for_model(
     asked: Sequence[str],
     recalled: Sequence[Fact],
     prefix_digest: tuple[str, str | None] | None,
+    max_history_tokens: int | None,
 ) -> tuple[list[AnyMessage], tuple[str, str | None]]:
     """The messages of the request, and the `prefix_digest` for the next call of the turn.
 
@@ -50,6 +52,8 @@ def for_model(
     # Not found if other middleware has put a summary in place of all of `asked`.
     start = next((i for i, m in enumerate(messages) if m.id in asked), 0)
     history = _without_thinking(_cut(messages[:start]))
+    if max_history_tokens is not None:
+        history = _within(history, max_history_tokens)  # Counted as it is sent.
     current = messages[start:]
     if recalled:
         lines = "\n".join(_line(fact) for fact in recalled)
@@ -84,8 +88,7 @@ def _cut(history: list[AnyMessage]) -> list[AnyMessage]:
     A tool's result follows its call with no message of the user in between, so none loses its call.
     A summary that `SummarizationMiddleware` put first stays, and counts as one of them.
     """
-    first = history[0].additional_kwargs.get("lc_source") if history else None
-    summary = history[:1] if first == "summarization" else []
+    summary = history[:1] if history and _is_summary(history[0]) else []
     if summary and len(history) <= HISTORY:
         return history  # The summary is the user's. A reply may follow it, and stays.
     older = history[len(summary) :]
@@ -105,6 +108,32 @@ def _cut(history: list[AnyMessage]) -> list[AnyMessage]:
         system = [m for m in rest if isinstance(m, SystemMessage)]
         rest = [*system, *_question_and_reply(older, older.index(asked[-1]))]
     return [*summary, *rest]
+
+
+def _within(history: list[AnyMessage], max_tokens: int) -> list[AnyMessage]:
+    """The newest of the history that fits, from a message of the user on.
+
+    A summary that fits stays, and counts. A leading `SystemMessage` stays, and does not count.
+    """
+    system = history[:1] if history and isinstance(history[0], SystemMessage) else []
+    older = history[len(system) :]
+    if count_tokens_approximately(older) <= max_tokens:
+        return history
+    summary = older[:1] if _is_summary(older[0]) else []
+    if count_tokens_approximately(summary) > max_tokens:
+        summary = []
+    kept = trim_messages(
+        older[len(summary) :],
+        max_tokens=max_tokens - count_tokens_approximately(summary),
+        token_counter=count_tokens_approximately,
+        start_on="human",
+    )
+    return [*system, *summary, *cast(list[AnyMessage], kept)]
+
+
+def _is_summary(message: AnyMessage) -> bool:
+    """Whether `SummarizationMiddleware` put it there."""
+    return message.additional_kwargs.get("lc_source") == "summarization"
 
 
 def _question_and_reply(history: list[AnyMessage], question: int) -> list[AnyMessage]:

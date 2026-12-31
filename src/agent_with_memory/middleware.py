@@ -105,12 +105,22 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
 
     Put it before any middleware that adds a message, so that the last user message it sees is the
     user's own.
+
+    `max_history_tokens` limits the messages before the current turn that a request carries, as
+    LangChain's `count_tokens_approximately` counts them without their thinking. The oldest go
+    first, a whole turn at a time, and a summary that is longer than the limit goes too. The system
+    prompt, the tools, the recalled facts and the current turn are not counted and never cut.
     """
 
     state_schema = TurnState
 
-    def __init__(self, memory: Memory, extractor: Extractor) -> None:
+    def __init__(
+        self, memory: Memory, extractor: Extractor, *, max_history_tokens: int | None = None
+    ) -> None:
         super().__init__()
+        if max_history_tokens is not None and max_history_tokens < 1:
+            raise ValueError("max_history_tokens must be at least 1, or None for no limit")
+        self._max_history_tokens = max_history_tokens
         self._memory = memory
         self._extractor = extractor
         # What each run has recalled for each message that carries facts: two turns may share a run,
@@ -273,7 +283,13 @@ class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
             # The turn was paused and has resumed. What it recalled was never checkpointed.
             recalled = cache[carrier] = turn.recalled(carrier)
 
-        messages, digest = for_model(request.messages, asked, recalled, state.get("prefix_digest"))
+        messages, digest = for_model(
+            request.messages,
+            asked,
+            recalled,
+            state.get("prefix_digest"),
+            self._max_history_tokens,
+        )
         turn.refuse_if_forgotten()  # Last, so that nothing comes between it and the call.
         return request.override(messages=messages), {"prefix_digest": digest}, turn
 
