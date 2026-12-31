@@ -29,7 +29,7 @@ from agent_with_memory.queries import (
     own_event,
     recallable,
 )
-from agent_with_memory.search import OVER_FETCH, Query, Search, statement_of
+from agent_with_memory.search import CANDIDATES, OVER_FETCH, Query, Search, statement_of
 from agent_with_memory.thread_keys import FORGOTTEN, ForgottenError, Run, ThreadKeys
 from agent_with_memory.time_limits import patience
 
@@ -38,8 +38,7 @@ from agent_with_memory.time_limits import patience
 FACTS = 20
 FOUND = 10
 
-# Of past messages search fetches this many, and this many of them are sent.
-CANDIDATES = 100
+# How many past messages are sent, at most.
 MESSAGES = 5
 
 # What makes two messages with the same id the same message.
@@ -153,8 +152,8 @@ class Turn:
         queries = []
         if len(latest) > FACTS:
             queries.append(Query(current(self._user), FOUND, FOUND * OVER_FETCH))
-        else:
-            self._search.look()
+        elif not self._recall_messages:
+            self._search.look()  # With it on, the search below looks, within its one time limit.
         if self._recall_messages:
             said = {"kind": "event", "user": self._user}
             queries.append(Query(said, CANDIDATES, CANDIDATES))
@@ -241,6 +240,9 @@ class Turn:
 
     def remember_reply(self, reply: AnyMessage, asked: Sequence[str], began: datetime) -> None:
         """Store the reply to the user's messages `asked`. This completes the turn.
+
+        The reply keeps what its questions were sent. With `recall_messages` each question gets its
+        `statement` too, from which on search finds it.
 
         `began` is when the turn did, also if it was paused since and this is a later run.
         """

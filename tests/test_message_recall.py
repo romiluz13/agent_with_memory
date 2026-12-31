@@ -1,6 +1,7 @@
 """`recall_messages`: what was said in the past reaches a later request, and forget removes it."""
 
 import re
+from dataclasses import replace
 
 import pytest
 from conftest import (
@@ -16,17 +17,21 @@ from conftest import (
     weather,
 )
 from langchain.agents import create_agent
+from langchain_core.embeddings import Embeddings
+from langchain_core.messages import AIMessage, HumanMessage
 from pymongo.database import Database
 from raw_scan import places_holding
+from test_forget_meets_a_turn import Meanwhile
 
-from agent_with_memory import Memory, UserMemoryMiddleware
+from agent_with_memory import ForgottenError, Memory, PreviewChangedError, UserMemoryMiddleware
+from agent_with_memory.check import check
 
 SAID = "The code of my locker is 4471."
 ASK = "What is the code of my locker?"
 
 
-def recalling(db: Database[Document]) -> Chat:
-    return Chat(Memory(db["memory"], recall_messages=True))
+def recalling(db: Database[Document], embeddings: Embeddings | None = None) -> Chat:
+    return Chat(Memory(db["memory"], embeddings, recall_messages=True))
 
 
 def told(chat: Chat, db: Database[Document], *said: str, conversation: str = "first") -> None:
@@ -234,3 +239,267 @@ def test_search_messages_raises_if_it_cannot_search(db: Database[Document]) -> N
         Memory(db["never_indexed"], recall_messages=True).search_messages("alice", "locker")
     with pytest.raises(ValueError):
         recalling(db).memory.search_messages({"$ne": None}, "locker")  # type: ignore[arg-type]
+
+
+# Forgetting
+
+
+HOME = "I live in Zanzibar."
+WHERE = "Where do I live?"
+
+
+def test_a_forgotten_message_is_not_recalled(db: Database[Document]) -> None:
+    chat = recalling(db)
+    told(chat, db, SAID)
+    [said, _] = chat.memory.events("alice", "first")
+    assert SAID in ask(chat)
+    assert places_holding("4471", db) >= {"memory.text", "memory.statement"}
+
+    chat.memory.forget("alice", chat.memory.preview("alice", said.id), keep=())
+
+    assert places_holding("4471", db) == set()
+    chat.use()
+    assert ask(chat, conversation="again") == ""
+    assert "4471" not in chat.model.last_request
+    assert chat.memory.search_messages("alice", "locker code") == []
+
+
+def test_after_keep_none_no_request_holds_the_forgotten_text(db: Database[Document]) -> None:
+    chat = recalling(db, Meanings())
+    told(chat, db, HOME)
+    chat.use(replies=["You live in Zanzibar."])
+    chat.say(WHERE, conversation="later")
+    assert HOME in block(chat)
+    chat.use()
+    chat.say("Do I live in Zanzibar still?", conversation="third")
+    chat.say("Thanks.", conversation="later")
+    wait_for_search(db)
+    [fact] = chat.memory.current_facts("alice")
+    assert places_holding("Zanzibar", db) >= {"memory.statement", "checkpoints.checkpoint"}
+    [repeated] = db["memory"].find({"text": "Do I live in Zanzibar still?"})
+    assert {"statement", "embedding"} <= set(repeated)
+
+    chat.memory.forget("alice", chat.memory.preview("alice", fact.id), keep=())
+
+    for conversation in ("first", "later", "third", "new"):
+        ask(chat, WHERE, conversation)
+        assert "Zanzibar" not in chat.model.last_request, conversation
+    # The question that repeated it in the user's own words stays, without a `statement`.
+    [repeated] = db["memory"].find({"text": "Do I live in Zanzibar still?"})
+    assert "statement" not in repeated and "embedding" not in repeated
+    assert places_holding("Zanzibar", db) == {"memory.text"}
+
+
+def test_a_question_that_still_has_a_reply_keeps_its_statement(db: Database[Document]) -> None:
+    chat = recalling(db)
+    told(chat, db, SAID, conversation="source")
+    first = Chat(chat.memory, chat.saver)
+    chat.use(replies=[AIMessage("One.", id="one")])
+    meanwhile = Meanwhile("during the model", lambda: chat.say(HumanMessage(ASK, id="q")))
+    first.use(replies=[AIMessage("Two.", id="two")], others=[meanwhile])
+    first.say(HumanMessage(ASK, id="q"))  # Its reply is stored last: `answered_by` names it.
+    [said, _] = chat.memory.events("alice", "source")
+
+    preview = chat.memory.preview("alice", said.id)
+    assert {one.reply.id for one in preview.replies} > {"one", "two"}
+    chat.memory.forget("alice", preview, keep=["one"])
+
+    stored = db["memory"].find_one({"_id": "q"})
+    assert stored is not None and stored["statement"] == ASK
+    wait_for_search(db)
+    assert [e.id for e in chat.memory.search_messages("alice", "locker code")] == ["q"]
+
+
+def test_a_message_without_its_reply_is_not_recalled_although_its_statement_is_left(
+    db: Database[Document],
+) -> None:
+    """As a process of version 2.0 leaves it, which knows of no `statement`."""
+    chat = recalling(db)
+    told(chat, db, SAID)
+    assert db["memory"].delete_one({"kind": "event", "role": "assistant"}).deleted_count
+
+    assert ask(chat) == ""
+    assert chat.memory.search_messages("alice", "locker code") == []
+
+
+def test_after_forget_user_nothing_is_recalled(db: Database[Document]) -> None:
+    chat = recalling(db)
+    told(chat, db, SAID)
+    assert places_holding("4471", db)
+
+    chat.memory.forget_user("alice")
+
+    assert places_holding("4471", db) == set()
+    assert ask(chat) == ""
+
+
+def test_a_vector_that_comes_late_is_not_stored_for_what_was_forgotten(
+    db: Database[Document],
+) -> None:
+    class ForgetsMeanwhile(Meanings):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            if texts == [SAID]:
+                [said, _] = memory.events("alice", "first")
+                assert places_holding("4471", db) >= {"memory.statement"}
+                memory.forget("alice", memory.preview("alice", said.id), keep=())
+            return super().embed_documents(texts)
+
+    memory = Memory(db["memory"], ForgetsMeanwhile(), recall_messages=True)
+    chat = Chat(memory)
+
+    chat.say(SAID)
+
+    assert places_holding("4471", db) == set()
+    assert not db["memory"].find_one({"embedding": {"$exists": True}})
+
+
+def test_the_reply_is_stored_before_the_vectors_of_its_questions_are_made(
+    db: Database[Document],
+) -> None:
+    class Stops(Meanings):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            raise KeyboardInterrupt
+
+    chat = Chat(Memory(db["memory"], Stops(), recall_messages=True))
+
+    with pytest.raises(KeyboardInterrupt):
+        chat.say(SAID)
+
+    [said, reply] = chat.memory.events("alice", "first")
+    assert (said.answered_by, reply.text) == (reply.id, "ok")
+
+
+def test_a_turn_that_waits_is_not_sent_a_forgotten_message(db: Database[Document]) -> None:
+    chat = recalling(db)
+    told(chat, db, SAID)
+    [said, _] = chat.memory.events("alice", "first")
+    chat.use(replies=[LOOK_UP, "Sunny."], tools=[weather], others=[ask_first()])
+    chat.say(ASK, conversation="later")
+    assert SAID in block(chat)
+
+    chat.memory.forget("alice", chat.memory.preview("alice", said.id), keep=())
+
+    with pytest.raises(ValueError):
+        approve(chat, "later")
+    assert len(chat.model.requests) == 1
+    assert places_holding("4471", db) == set()
+
+
+def test_a_message_forgotten_while_the_turn_recalls_it_is_not_sent(
+    db: Database[Document],
+) -> None:
+    class ForgetsMeanwhile(Meanings):
+        def embed_query(self, text: str) -> list[float]:
+            if text == ASK:
+                [said, _] = memory.events("alice", "first")
+                memory.forget("alice", memory.preview("alice", said.id), keep=())
+            return super().embed_query(text)
+
+    memory = Memory(db["memory"], ForgetsMeanwhile(), recall_messages=True)
+    chat = Chat(memory)
+    told(chat, db, SAID)
+    sent = len(chat.model.requests)
+
+    with pytest.raises(ForgottenError):
+        chat.say(ASK, conversation="later")
+
+    assert len(chat.model.requests) == sent
+
+
+# What the preview shows
+
+
+def test_a_reply_told_by_a_recalled_message_is_listed_also_without_its_question(
+    db: Database[Document],
+) -> None:
+    chat = recalling(db)
+    told(chat, db, SAID)
+    [said, own] = chat.memory.events("alice", "first")
+    chat.use(replies=["It is 4471."])
+    chat.say(ASK, conversation="later")
+    [question, reply] = chat.memory.events("alice", "later")
+    listed = {one.reply.id: one.why for one in chat.memory.preview("alice", said.id).replies}
+    assert listed == {own.id: "answers", reply.id: "sent"}
+
+    keep = [reply.id]
+    chat.memory.forget("alice", chat.memory.preview("alice", question.id), keep=keep)
+    preview = chat.memory.preview("alice", said.id)
+
+    assert {one.reply.id: one.why for one in preview.replies} == {
+        own.id: "answers",
+        reply.id: "sent",
+    }
+    chat.memory.forget("alice", preview, keep=())
+    assert places_holding("4471", db) == set()
+
+
+def test_a_reply_keeps_what_its_question_was_sent_also_with_recall_off(
+    db: Database[Document],
+) -> None:
+    chat = Chat(Memory(db["memory"]))
+    chat.say(HOME)
+    chat.say(WHERE, conversation="later")
+    [fact] = chat.memory.current_facts("alice")
+    [question, reply] = chat.memory.events("alice", "later")
+    chat.memory.forget("alice", chat.memory.preview("alice", question.id), keep=[reply.id])
+
+    listed = {one.reply.id: one.why for one in chat.memory.preview("alice", fact.id).replies}
+
+    assert listed[reply.id] == "sent"
+
+
+def test_the_preview_lists_similar_messages_and_deletes_none_by_itself(
+    db: Database[Document],
+) -> None:
+    chat = recalling(db)
+    told(chat, db, HOME, conversation="first")
+    told(chat, db, "Zanzibar is where I live", conversation="second")
+    [said, _] = chat.memory.events("alice", "first")
+    [other, _] = chat.memory.events("alice", "second")
+    [fact] = chat.memory.current_facts("alice")
+
+    preview = chat.memory.preview("alice", fact.id)
+
+    assert (preview.similar, preview.similar_search) == ((other,), "text")
+    assert chat.memory.preview("alice", said.id).similar == (other,)
+    chat.memory.forget("alice", preview, keep=())
+    assert chat.memory.events("alice", "second")[0].text == other.text
+
+
+def test_without_recall_the_preview_lists_no_similar_messages(db: Database[Document]) -> None:
+    told(recalling(db), db, HOME, "Zanzibar is where I live")
+    memory = Memory(db["memory"])
+    [fact] = memory.current_facts("alice")
+
+    preview = memory.preview("alice", fact.id)
+
+    assert (preview.similar, preview.similar_search) == ((), "unused")
+
+
+def test_the_new_preview_of_a_changed_one_searches_for_similar_messages_too(
+    db: Database[Document],
+) -> None:
+    """MongoDB refuses a search inside a transaction, so this one is made after it."""
+    chat = recalling(db)
+    told(chat, db, HOME)
+    told(chat, db, "Zanzibar is where I live", conversation="second")
+    [fact] = chat.memory.current_facts("alice")
+    shown = chat.memory.preview("alice", fact.id)
+    chat.say("I live in Oslo.")  # It replaces the fact,
+    [newer] = chat.memory.current_facts("alice")
+    shown = replace(chat.memory.preview("alice", newer.id), replaced=())  # which `shown` hides.
+
+    with pytest.raises(PreviewChangedError) as changed:
+        chat.memory.forget("alice", shown, keep=())
+
+    assert changed.value.preview.similar_search == "text"
+    assert [e.text for e in changed.value.preview.similar] == ["Zanzibar is where I live"]
+
+
+def test_the_check_passes_with_recall_of_messages(
+    db: Database[Document], capsys: pytest.CaptureFixture[str]
+) -> None:
+    memory = Memory(db["memory"], Meanings(), recall_messages=True)
+    Chat(memory).say("Hello")
+
+    assert check(memory) == 0, capsys.readouterr().out

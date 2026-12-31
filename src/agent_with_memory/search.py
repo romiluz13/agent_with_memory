@@ -27,6 +27,8 @@ FILTERS = {"kind": "token", "user": "token", "current": "boolean"}
 
 # A query of more than 1,024 words is refused, and a word has at least one character.
 QUERY_CHARACTERS = 1000
+# How many past messages a search fetches, before those that may not be recalled are left out.
+CANDIDATES = 100
 # How much of a past message is kept in its `statement`.
 STATEMENT_CHARACTERS = 500
 # How many times more to fetch than asked for, because some results turn out to be out of date.

@@ -32,11 +32,11 @@ from agent_with_memory.queries import (
     recallable,
 )
 from agent_with_memory.saver import ForgettingSaver
-from agent_with_memory.search import Query, Search
+from agent_with_memory.search import CANDIDATES, Query, Search
 from agent_with_memory.thread_ids import make_thread_id, named
 from agent_with_memory.thread_keys import RUN, Run, ThreadKeys
 from agent_with_memory.time_limits import patience
-from agent_with_memory.turn import CANDIDATES, Turn
+from agent_with_memory.turn import Turn
 
 # The indexes of the collection, but for those of search. `check` looks for them.
 INDEX_KEYS = (
@@ -83,7 +83,8 @@ class Memory:
         self._search = Search(self._collection, embeddings)
         self._recall_messages = recall_messages
         self._keys = ThreadKeys(self._collection)
-        self._forgetting = Forgetting(self._collection, self._keys)
+        similar = self._search if recall_messages else None
+        self._forgetting = Forgetting(self._collection, self._keys, similar)
 
     def create_indexes(self, timeout: float = 120) -> None:
         """Create the indexes that are missing, and wait up to `timeout` seconds for them.
@@ -261,6 +262,8 @@ class Memory:
 
     def preview(self, user: str, fact_or_message_id: str) -> Preview:
         """What `forget` would delete, and what would change. It changes nothing.
+
+        With `recall_messages` it also lists `similar`: other messages that may say the same.
 
         With a fact, what it replaced and the messages behind them go. With a message of the user,
         the message and its facts go. What those replaced is current again, unless a fact that stays

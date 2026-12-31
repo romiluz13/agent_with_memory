@@ -11,20 +11,25 @@ from pymongo import ASCENDING, timeout
 from pymongo.collection import Collection
 from pymongo.errors import PyMongoError
 
-from agent_with_memory.documents import Document, Event, Fact, to_event, to_fact
-from agent_with_memory.queries import closed_by
+from agent_with_memory.documents import Document, Event, Fact, Searched, to_event, to_fact
+from agent_with_memory.queries import answered, closed_by
+from agent_with_memory.search import CANDIDATES, Query, Search
 from agent_with_memory.thread_keys import ThreadKeys
 from agent_with_memory.time_limits import LONGEST_FORGET, longest_forget, patience
 
 logger = logging.getLogger(__name__)
+
+# How many similar messages a preview lists, at most.
+SIMILAR = 10
 
 
 @dataclass(frozen=True)
 class MayRepeat:
     """A reply that may repeat what is deleted, and why. The likeliest reason comes first.
 
-    "answers": it answered a message that goes. "sent": the message it answered was sent one of the
-    deleted facts. "later": something before it in its conversation is one of the other two.
+    "answers": it answered a message that goes. "sent": it, or the message it answered, was sent one
+    of the deleted facts or messages. "later": something before it in its conversation is one of the
+    other two.
     """
 
     reply: Event
@@ -46,6 +51,11 @@ class Preview:
     current_again: tuple[Fact, ...]  # Stay: replaced by a fact that goes, and not overtaken since.
     same_text: tuple[Fact, ...]  # Stay: other current facts that say the same.
     waiting: tuple[str, ...]  # The conversations with a turn that waits for approval. It ends.
+    # With `recall_messages`: up to ten other messages of the user that search finds for what goes,
+    # which may say the same. Nothing of them is deleted by itself. `similar_search` says how the
+    # search went, so that none found can be told from none searched.
+    similar: tuple[Event, ...] = ()
+    similar_search: Searched = "unused"
 
 
 @dataclass(frozen=True)
@@ -69,13 +79,38 @@ class PreviewChangedError(RuntimeError):
         self.preview = preview
 
 
+class _MoreGoesError(Exception):
+    """Ends the transaction of a forget whose preview no longer shows all that would go."""
+
+
 class Forgetting:
-    def __init__(self, collection: Collection[Document], keys: ThreadKeys) -> None:
+    def __init__(
+        self, collection: Collection[Document], keys: ThreadKeys, search: Search | None
+    ) -> None:
         self._collection = collection
         self._keys = keys
+        self._search = search  # For the similar messages. None without `recall_messages`.
 
     def preview(self, user: str, asked: str) -> Preview:
-        return replace(self._what_goes(user, asked), waiting=self._keys.waiting(user))
+        """Outside any transaction, because MongoDB refuses a search in one."""
+        goes = self._what_goes(user, asked)
+        similar, searched = self._similar(user, goes)
+        waiting = self._keys.waiting(user)
+        return replace(goes, waiting=waiting, similar=similar, similar_search=searched)
+
+    def _similar(self, user: str, goes: Preview) -> tuple[tuple[Event, ...], Searched]:
+        if self._search is None:
+            return (), "unused"
+        texts = [message.text for message in goes.messages]
+        texts += [fact.text for fact in _going(goes)]
+        wanted = Query({"kind": "event", "user": user}, CANDIDATES, CANDIDATES)
+        [(found, searched)] = self._search.find_each("\n".join(texts), wanted)
+        others = {"$in": _ids(found), "$nin": [message.id for message in goes.messages]}
+        mine = {"_id": others, "kind": "event", "user": user, "role": "user"}
+        with patience():
+            stored = {message["_id"]: message for message in self._find(mine)}
+        best = [stored[id] for id in _ids(found) if id in stored]
+        return tuple(map(to_event, best[:SIMILAR])), searched
 
     def _what_goes(self, user: str, asked: str) -> Preview:
         """`asked` is the id of a fact, or of a message of the user."""
@@ -114,13 +149,15 @@ class Forgetting:
     def _may_repeat(self, user: str, messages: set[str], facts: set[str]) -> tuple[MayRepeat, ...]:
         """Every reply that had one of these in its request, or a reply that had.
 
-        A conversation knows it from the moment that a message said it there, or a fact was sent.
+        A conversation knows it from the moment that a message said it there, or it was sent. A
+        reply holds itself what it was sent, so it is found also if its question is gone.
         """
         # All events at once, because one query for each conversation is too slow for thousands.
         found = self._find({"kind": "event", "user": user})
         events = {event["_id"]: event for event in found}
-        # The user's messages whose request held one of these.
-        told = {id for id, event in events.items() if id in messages or _was_sent(event, facts)}
+        # The messages that are one of these, or whose request held one, replies included.
+        gone = facts | messages
+        told = {id for id, event in events.items() if id in messages or _was_sent(event, gone)}
         holding: set[str] = set()  # The conversations that have held one so far.
         replies = []
         for id, event in events.items():
@@ -133,7 +170,7 @@ class Forgetting:
         def why(reply: Document) -> Literal["answers", "sent", "later"]:
             if not messages.isdisjoint(reply["answers"]):
                 return "answers"
-            return "later" if told.isdisjoint(reply["answers"]) else "sent"
+            return "sent" if not told.isdisjoint([reply["_id"], *reply["answers"]]) else "later"
 
         listed = [
             MayRepeat(
@@ -152,8 +189,11 @@ class Forgetting:
             raise ValueError('`keep` must be "all", or ids of replies that the preview shows.')
         with patience():
             self._keys.hold(user)  # If a dead process does, this fails as soon as a turn would.
-        with longest_forget():
-            forgotten = self._keys.transaction(lambda: self._forget(user, preview, keep))
+        try:
+            with longest_forget():
+                forgotten = self._keys.transaction(lambda: self._forget(user, preview, keep))
+        except _MoreGoesError:
+            raise PreviewChangedError(self.preview(user, preview.id)) from None
         try:
             self._clear(user)
         except (PyMongoError, TimeoutError):
@@ -169,7 +209,7 @@ class Forgetting:
         facts = {fact.id for fact in _going(now)}
         # No more messages either: one goes only for a fact that came from it, or if asked for.
         if not facts <= {fact.id for fact in _going(shown)}:
-            raise PreviewChangedError(self.preview(user, shown.id))
+            raise _MoreGoesError
         messages = {message.id for message in now.messages}
         kept = {one.reply.id for one in now.replies if keep == "all" or one.reply.id in keep}
         replies = {one.reply.id for one in now.replies} - kept
@@ -187,8 +227,20 @@ class Forgetting:
             {**mine, "kind": "event", "_id": {"$in": [*messages, *replies]}},
             [{"$replaceWith": marker}],
         )
+        asked = {m.id for one in now.replies if one.reply.id in replies for m in one.asked}
+        self._unset_statements(user, [*asked - messages])
         self._keys.change(user)
         return Forgotten(tuple(facts), tuple(messages), tuple(replies), tuple(kept))
+
+    def _unset_statements(self, user: str, questions: list[str]) -> None:
+        """Take these messages, whose reply went, out of search if no reply of theirs is left."""
+        mine = {"kind": "event", "user": user}
+        asked = {**mine, "_id": {"$in": questions}}
+        fields = {"conversation": 1, "answered_by": 1}
+        stored = list(self._collection.find(asked, fields))
+        lost = {*_ids(stored)} - answered(self._collection, user, stored)
+        unset = {"$unset": {"statement": "", "embedding": ""}}
+        self._collection.update_many({**mine, "_id": {"$in": [*lost]}}, unset)
 
     def _left_behind(self, user: str, going: Iterable[Fact]) -> list[tuple[Document, str | None]]:
         """The facts that stay and were replaced by one that goes, each with its heir if it has one.
@@ -228,9 +280,12 @@ def _heir(id: str, gone: dict[str, Fact]) -> str | None:
     return id
 
 
-def _was_sent(message: Document, facts: set[str]) -> bool:
-    """Whether one of these facts was sent with the message, in any try of it."""
-    return not facts.isdisjoint(message.get("ever_sent", ()))
+def _was_sent(event: Document, gone: set[str]) -> bool:
+    """Whether one of these facts or messages was sent with the message, in any try of it.
+
+    Of a reply: with one of the messages that it answered.
+    """
+    return not gone.isdisjoint(event.get("ever_sent", ()))
 
 
 def _going(preview: Preview) -> list[Fact]:

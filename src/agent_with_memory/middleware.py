@@ -14,7 +14,7 @@
 If anything fails before the reply is stored, nothing of the turn is in a later request. The user's
 messages stay stored, unless `before_agent` failed before it could store them. All that a turn reads
 and stores goes through one `Turn`. What must last from one step to the next is in `TurnState`, but
-for the recalled facts, which stay in the middleware. What the model is sent is in
+for what was recalled, which stays in the middleware. What the model is sent is in
 `model_request`.
 """
 
@@ -100,8 +100,9 @@ class TurnState(AgentState[Any]):
 class UserMemoryMiddleware(AgentMiddleware[TurnState, Any, Any]):
     """Gives a LangChain agent memory across conversations.
 
-    Before a turn it stores the user's messages and recalls facts for them. Each model request
-    carries those facts. After the reply it stores the reply and extracts new facts.
+    Before a turn it stores the user's messages and recalls facts for them, and past messages with
+    `recall_messages`. Each model request carries what was recalled. After the reply it stores the
+    reply and extracts new facts.
 
     If a turn fails, send the same message again, or go on with another one. Either way the failed
     attempt is not part of the conversation. If only the extraction failed, call `extract`.
