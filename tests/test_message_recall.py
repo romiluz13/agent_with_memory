@@ -503,3 +503,26 @@ def test_the_check_passes_with_recall_of_messages(
     Chat(memory).say("Hello")
 
     assert check(memory) == 0, capsys.readouterr().out
+
+
+def test_one_query_vector_serves_the_search_of_facts_and_of_messages(
+    db: Database[Document],
+) -> None:
+    asked: list[str] = []
+
+    class Counted(Meanings):
+        def embed_query(self, text: str) -> list[float]:
+            asked.append(text)
+            return super().embed_query(text)
+
+    chat = recalling(db, Counted())
+    chat.use(replies=["ok"] * 22)
+    told(chat, db, *(f"I have a pet{n}." for n in range(21)))
+    asked.clear()
+
+    chat.say("Which pet do I have?", conversation="later")
+
+    assert asked == ["Which pet do I have?"]
+    [question, _] = chat.memory.events("alice", "later")
+    assert question.receipt is not None
+    assert (question.receipt.search, question.receipt.message_search) == ("hybrid", "hybrid")
