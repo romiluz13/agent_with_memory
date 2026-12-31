@@ -34,6 +34,7 @@ from agent_with_memory import Fact, Forgotten, Memory, Preview
 from agent_with_memory.check import check
 from agent_with_memory.documents import to_fact
 from agent_with_memory.memory import INDEX_KEYS
+from agent_with_memory.middleware import Recalls
 from agent_with_memory.raw_look import places_holding
 from agent_with_memory.search import Search
 from agent_with_memory.thread_ids import make_thread_id
@@ -241,9 +242,9 @@ def recall_is_replaced_by(
     def patched(memory: Memory, patch: pytest.MonkeyPatch) -> None:
         recall = Turn.recall
 
-        def broken(turn: Turn, asked: Sequence[str], history: Set[str]) -> list[Fact]:
-            chosen = recall(turn, asked, history)
-            return [*chosen, *map(to_fact, also(turn))] if also else []
+        def broken(turn: Turn, asked: Sequence[str], history: Set[str]) -> Recalls:
+            chosen, past = recall(turn, asked, history)
+            return ([*chosen, *map(to_fact, also(turn))] if also else []), past
 
         patch.setattr(Turn, "recall", broken)
 
@@ -289,8 +290,9 @@ def a_second_user_is_sent_what_is_not_shown(memory: Memory, patch: pytest.Monkey
 def the_new_fact_is_not_sent(memory: Memory, patch: pytest.MonkeyPatch) -> None:
     recall = Turn.recall
 
-    def without(turn: Turn, asked: Sequence[str], history: Set[str]) -> list[Fact]:
-        return [f for f in recall(turn, asked, history) if not f.text.startswith("My boat is now")]
+    def without(turn: Turn, asked: Sequence[str], history: Set[str]) -> Recalls:
+        facts, past = recall(turn, asked, history)
+        return [f for f in facts if not f.text.startswith("My boat is now")], past
 
     patch.setattr(Turn, "recall", without)
 

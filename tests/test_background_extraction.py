@@ -242,7 +242,8 @@ def test_retries_of_older_turns_leave_a_newer_message_its_own(memory: Memory) ->
     held = Held(extractor)
     chat, middleware = behind(memory, held)
     # The first is still read while the others are said, so their work waits behind it.
-    for said in ("Hello", "I live in Paris.", "I live in Rome.", "I live in Oslo.", "I have a cat."):
+    homes = [f"I live in {city}." for city in ("Paris", "Rome", "Oslo")]
+    for said in ("Hello", *homes, "I have a cat."):
         chat.say(said)
     held.go.set()
     assert middleware.wait(30)

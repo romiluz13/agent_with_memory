@@ -1,11 +1,12 @@
 """`max_history_tokens`: how much of the history before the current turn a request carries."""
 
 from collections.abc import Iterable, Sequence
+from typing import Any
 
 import pytest
 from conftest import LOOK_UP, Chat, ScriptedModel, scripted_extractor, weather
 from langchain.agents import create_agent
-from langchain.agents.middleware import SummarizationMiddleware
+from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -164,9 +165,8 @@ def test_a_summary_that_took_the_question_in_is_cut_and_the_question_stays(
     chat.say("I live in Paris.", conversation="before")
     chat.model = ScriptedModel(messages=iter([LOOK_UP, "Rain."]))
     middleware = UserMemoryMiddleware(chat.memory, scripted_extractor, max_history_tokens=50)
-    chat.agent = create_agent(
-        chat.model, [weather], middleware=[middleware, summarizes], checkpointer=chat.saver
-    )
+    both: list[AgentMiddleware[Any, Any, Any]] = [middleware, summarizes]
+    chat.agent = create_agent(chat.model, [weather], middleware=both, checkpointer=chat.saver)
 
     chat.say("Will it rain?")
 
@@ -182,7 +182,7 @@ def test_a_summary_that_took_the_question_in_is_cut_and_the_question_stays(
 
 def test_the_limit_of_40_messages_keeps_a_turn_whole_too(chat: Chat) -> None:
     more = HumanMessage("And?", id="more")
-    history = [HumanMessage("Why?", id="first"), more, AIMessage("So.", id="so")]
+    history: list[AnyMessage] = [HumanMessage("Why?", id="first"), more, AIMessage("So.", id="so")]
     # 37 more messages, so that 40 end between the two questions.
     for n in range(18):
         history += [HumanMessage("Hm?", id=f"h{n}"), AIMessage("Hm.", id=f"m{n}")]

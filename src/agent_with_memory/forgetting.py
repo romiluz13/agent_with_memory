@@ -169,9 +169,9 @@ class Forgetting:
         # `began`, and no conversation that a reply is in.
         since: dict[str | None, datetime] = {}
         for event in (events[id] for id in holds):
-            if began := event.get("began"):
+            if "began" in event:
                 here = event["conversation"]
-                since[here] = min(began, since.get(here, began))
+                since[here] = min(since.setdefault(here, event["began"]), event["began"])
         holding: set[str] = set()  # The conversations that have held one so far.
         replies = []
         for id, event in events.items():
